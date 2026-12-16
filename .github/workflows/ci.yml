@@ -43,6 +43,8 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
+      - name: Check public source boundaries before installing dependencies
+        run: node scripts/check-public.mjs
       - run: npm ci --ignore-scripts
       - run: npm test
       - name: Test the generated schema on an isolated database
