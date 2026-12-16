@@ -22,7 +22,18 @@ export default {
     },
   },
   decisions: {
-    inspect: { on: 'reading', via: ['specification_id'], intent: 'request_remeasurement' },
-    lookup: { on: 'reading' },
+    inspect: {
+      on: 'reading',
+      via: ['specification_id'],
+      answer: { within_limits: { type: 'bool' } },
+      intents: {
+        request_remeasurement: { measured_um: { type: 'int' }, feature: { type: 'text' } },
+      },
+    },
+    lookup: {
+      on: 'reading',
+      select: { reading: ['feature', 'drawing_ref'] },
+      answer: { feature: { type: 'text' } },
+    },
   },
 } as const satisfies Model;

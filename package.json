@@ -36,7 +36,8 @@
     "test:pg": "npm run build && npm run example && node test/postgres.ts",
     "demo": "npm run build && npm run example && node examples/first-article.ts",
     "check:artifacts": "node dist/cli.js check examples/first-article.model.ts build/first-article && node dist/cli.js check examples/maintenance.model.ts build/maintenance",
-    "demo:maintenance": "npm run build && npm run example && node examples/maintenance.ts"
+    "demo:maintenance": "npm run build && npm run example && node examples/maintenance.ts",
+    "demo:replay": "npm run build && npm run example && node examples/replay.ts"
   },
   "dependencies": {
     "acorn": "8.19.2"

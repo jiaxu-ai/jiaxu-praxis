@@ -6,6 +6,11 @@ test('maintenance review compares elapsed cycles, including the threshold, witho
   for (const current_cycles of [349, 350, 351]) {
     const result = demo({ ...machine, current_cycles });
     assert.equal(result.kind, 'answer');
+    assert.deepEqual(result.value, {
+      review_due: current_cycles >= 350,
+      elapsed_cycles: current_cycles - 300,
+      remaining_cycles: Math.max(0, 350 - current_cycles),
+    });
     assert.equal(
       result.reason,
       current_cycles < 350 ? 'Review point not reached.' : 'Review point reached.',

@@ -35,7 +35,18 @@ test('first-article JSON adapter only accepts a snapshot', () => {
       execFileSync(process.execPath, ['examples/first-article.ts', arg], { encoding: 'utf8', input }),
     );
   const sample = run('sample');
-  assert.equal(run('describe').intent, 'request_remeasurement');
+  assert.deepEqual(Object.keys(run('describe').intents), ['request_remeasurement']);
   assert.equal(run('preview', JSON.stringify(sample)).kind, 'propose');
   assert.equal(run('preview', JSON.stringify({ ...sample, grant: { actor: 'other' } })).kind, 'need');
+});
+
+test('host can reproduce three archived hypotheses without changing the source record', () => {
+  const records: { name: string; kind: string; inputDigest: string }[] = JSON.parse(
+    execFileSync(process.execPath, ['examples/replay.ts'], { encoding: 'utf8' }),
+  );
+  assert.deepEqual(
+    records.map((r) => r.kind),
+    ['propose', 'answer', 'answer'],
+  );
+  assert.equal(new Set(records.map((r) => r.inputDigest)).size, 3);
 });

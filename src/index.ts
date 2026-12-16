@@ -1,4 +1,16 @@
-export type { Decision, Facts, Field, Identity, Key, Model, Row, Rule, Scope } from './model.js';
-export { validate } from './model.js';
-export { preview, describe } from './runtime.js';
-export type { Grant, Preview, Evidence } from './runtime.js';
+export type {
+  Decision,
+  Definition,
+  Facts,
+  Field,
+  Identity,
+  Key,
+  Model,
+  Primitive,
+  Row,
+  Rule,
+  Scope,
+} from './model.js';
+export { modelDigest, validate } from './model.js';
+export { preview, describe, normalizeRow } from './runtime.js';
+export type { Binding, Grant, Preview, Evidence, Trace } from './runtime.js';

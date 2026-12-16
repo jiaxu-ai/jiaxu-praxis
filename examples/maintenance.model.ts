@@ -12,6 +12,14 @@ export default {
     },
   },
   decisions: {
-    review_due: { on: 'machine', via: ['plan_id'] },
+    review_due: {
+      on: 'machine',
+      via: ['plan_id'],
+      answer: {
+        review_due: { type: 'bool' },
+        elapsed_cycles: { type: 'int' },
+        remaining_cycles: { type: 'int' },
+      },
+    },
   },
 } as const satisfies Model;

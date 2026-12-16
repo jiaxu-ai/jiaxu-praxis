@@ -13,3 +13,5 @@ Use Node 24.12+ on the 24 line or Node 26. Run `npm ci --ignore-scripts` followe
 - Keep declarations data-only. Submit code for human review separately from model input.
 - Test the expected result, missing evidence and a refusal. Document the scope and any incompatible behavior.
 - Check the diff and commit metadata before opening a pull request. Only submit material you are entitled to contribute under [Apache-2.0](LICENSE).
+
+Run `node scripts/check-public.mjs` after staging changes. It checks tracked paths, local addresses, common output files, literal imports and npm metadata before CI installs dependencies. Review the package allowlist when adding a dependency. The check is a backstop. It cannot determine whether a fixture or algorithm was derived from a private source.

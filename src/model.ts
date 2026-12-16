@@ -1,53 +1,92 @@
-// A small value language. A ref names its target once for the type, SQL and replay.
-export type Field = Readonly<
-  | {
-      type: 'text' | 'int' | 'bool' | 'date' | 'instant';
-      nullable?: true;
-    }
-  | { ref: string }
->;
+import { createHash } from 'node:crypto';
+
+export type Primitive = Readonly<{
+  type: 'text' | 'int' | 'bool' | 'date' | 'instant';
+  nullable?: true;
+}>;
+export type Field = Primitive | Readonly<{ ref: string; nullable?: true; entityField?: string }>;
+type Shape = Readonly<Record<string, Primitive>>;
+export type Definition = Readonly<{
+  on: string;
+  via?: readonly string[];
+  select?: Readonly<Record<string, readonly string[]>>;
+  answer?: Shape;
+  intents?: Readonly<Record<string, Shape>>;
+}>;
 export type Model = Readonly<{
   namespace: string;
   version: number;
+  shared?: readonly string[];
   objects: Readonly<Record<string, Readonly<Record<string, Field>>>>;
-  decisions: Readonly<Record<string, Readonly<{ on: string; via?: readonly string[]; intent?: string }>>>;
+  decisions: Readonly<Record<string, Definition>>;
 }>;
 
 export type Scope = Readonly<{ tenant_id: number; entity_id: number }>;
 export type Identity = Scope & Readonly<{ id: number; revision: string }>;
+type Nullable<F> = F extends { nullable: true } ? null : never;
 type Value<F> = F extends { ref: string } | { type: 'int' }
   ? number
   : F extends { type: 'bool' }
     ? boolean
     : string;
-export type Row<M extends Model, O extends keyof M['objects']> = Identity & {
-  readonly [K in keyof M['objects'][O]]:
-    Value<M['objects'][O][K]> | (M['objects'][O][K] extends { nullable: true } ? null : never);
-};
+type Values<F> = string extends keyof F
+  ? Readonly<Record<string, unknown>>
+  : { readonly [K in keyof F]: Value<F[K]> | Nullable<F[K]> };
+type Shared<M> = M extends { shared: readonly (infer S)[] } ? S : never;
+// A model loaded at runtime has lost literal field and scope information.
+export type Row<M extends Model, O extends keyof M['objects']> = string extends keyof M['objects']
+  ? Readonly<Record<string, unknown>> & Omit<Identity, 'entity_id'> & { readonly entity_id?: number }
+  : (O extends Shared<M> ? Omit<Identity, 'entity_id'> : Identity) & Values<M['objects'][O]>;
+
 export type Key<M extends Model> = keyof M['decisions'] & string;
 type Target<M extends Model, K extends Key<M>> = M['decisions'][K]['on'] & keyof M['objects'];
 type Via<D> = D extends { via: readonly (infer K extends string)[] } ? K : never;
 type Ref<F> = F extends { ref: infer R extends string } ? R : never;
-
+type View<M extends Model, K extends Key<M>, O extends keyof M['objects']> = M['decisions'][K] extends {
+  select: infer S;
+}
+  ? O extends keyof S
+    ? Pick<
+        Row<M, O>,
+        Extract<keyof Row<M, O>, keyof Identity | (S[O] extends readonly (infer F)[] ? F : never)>
+      >
+    : Row<M, O>
+  : Row<M, O>;
+type Link<M extends Model, K extends Key<M>, P extends string> = M['objects'][Target<M, K>][P &
+  keyof M['objects'][Target<M, K>]];
 export type Facts<M extends Model, K extends Key<M>> = Readonly<{
-  subject: Row<M, Target<M, K>>;
+  subject: View<M, K, Target<M, K>>;
   links: {
-    readonly [P in Via<M['decisions'][K]>]: Row<
-      M,
-      Ref<M['objects'][Target<M, K>][P & keyof M['objects'][Target<M, K>]]> & keyof M['objects']
-    >;
+    readonly [P in Via<M['decisions'][K]>]:
+      View<M, K, Ref<Link<M, K, P>> & keyof M['objects']> | Nullable<Link<M, K, P>>;
   };
 }>;
 
-export type Decision<D> =
-  | Readonly<{ kind: 'answer' | 'deny' | 'need'; reason: string }>
-  | (D extends { intent: infer I extends string }
-      ? Readonly<{ kind: 'propose'; intent: I; reason: string }>
-      : never);
+type Proposal<I> = {
+  [P in keyof I & string]: Readonly<{ kind: 'propose'; intent: P; params: Values<I[P]>; reason: string }>;
+}[keyof I & string];
+
+export type Refusal = Readonly<{ kind: 'need' | 'deny'; code: string; reason: string }>;
+type DeclaredDecision<D> =
+  | Refusal
+  | (Readonly<{ kind: 'answer'; reason: string }> &
+      (D extends { answer: infer A } ? { readonly value: Values<A> } : { readonly code: string }))
+  | (D extends { intents: infer I } ? Proposal<I> : never);
+export type Decision<D> = Definition extends D
+  ? DeclaredDecision<{} | { answer: Shape } | { intents: Record<string, Shape> }>
+  : DeclaredDecision<D>;
 export type Rule<M extends Model, K extends Key<M>> = (
   facts: Facts<M, K>,
   nowMs: number,
 ) => Decision<M['decisions'][K]>;
+
+// Scope columns retain their identity constraints even if the projection
+// omits the reference that established those constraints.
+export function entityFields(fields: Model['objects'][string]): ReadonlySet<string> {
+  return new Set(
+    Object.values(fields).flatMap((f) => ('ref' in f && f.entityField ? [f.entityField] : [])),
+  );
+}
 
 export function object(value: unknown): value is Record<string, unknown> {
   return (
@@ -63,57 +102,105 @@ export function positive(v: unknown): v is number {
 export function exact(o: Record<string, unknown>, keys: readonly string[]): boolean {
   return Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k));
 }
-export const identityFields = ['tenant_id', 'entity_id', 'id', 'revision'] as const;
-
+export const identityFields = Object.freeze(['tenant_id', 'entity_id', 'id', 'revision'] as const);
+export function isIdentifier(s: unknown): s is string {
+  return typeof s === 'string' && /^[a-z][a-z0-9_]*$/.test(s) && !['constructor', 'prototype'].includes(s);
+}
 function identifier(s: unknown): asserts s is string {
-  if (
-    typeof s !== 'string' ||
-    !/^[a-z][a-z0-9_]{0,47}$/.test(s) ||
-    [
-      'constructor',
-      'prototype',
-      'pg_catalog',
-      'public',
-      'information_schema',
-      'oid',
-      'xmin',
-      'xmax',
-      'cmin',
-      'cmax',
-      'ctid',
-      'tableoid',
-    ].includes(s) ||
-    s.startsWith('pg_')
-  ) {
-    throw Error('Invalid or reserved identifier: ' + String(s));
-  }
+  if (!isIdentifier(s)) throw Error('Invalid or reserved identifier: ' + String(s));
+}
+function subset(o: Record<string, unknown>, keys: string[]) {
+  return Object.keys(o).every((k) => keys.includes(k));
 }
 function field(f: unknown): f is Field {
-  if (!object(f)) return false;
-  if (exact(f, ['ref'])) {
-    identifier(f.ref);
-    return true;
-  }
+  if (!object(f) || ('nullable' in f && f.nullable !== true)) return false;
+  if ('ref' in f)
+    return (
+      subset(f, ['ref', 'entityField', 'nullable']) &&
+      isIdentifier(f.ref) &&
+      (!('entityField' in f) || isIdentifier(f.entityField))
+    );
   return (
-    (exact(f, ['type']) || (exact(f, ['type', 'nullable']) && f.nullable === true)) &&
+    subset(f, ['type', 'nullable']) &&
     typeof f.type === 'string' &&
     ['text', 'int', 'bool', 'date', 'instant'].includes(f.type)
   );
 }
+function shape(value: unknown) {
+  if (!object(value)) throw Error('Expected flat fields');
+  for (const [key, f] of Object.entries(value)) {
+    identifier(key);
+    if (!field(f) || 'ref' in f) throw Error('Invalid output field: ' + key);
+  }
+}
+function names(input: unknown): asserts input is string[] {
+  if (!Array.isArray(input) || !input.every(isIdentifier) || new Set(input).size !== input.length)
+    throw Error('Expected unique identifiers');
+}
+function checkDecision(d: unknown, objects: Record<string, unknown>) {
+  if (!object(d) || !subset(d, ['on', 'via', 'select', 'answer', 'intents']) || !isIdentifier(d.on))
+    throw Error('Invalid decision');
+  const fields = objects[d.on];
+  if (!object(fields)) throw Error('Unknown subject');
+  const visible = new Set([d.on]);
+  const required = new Set<string>();
+  if ('via' in d) {
+    names(d.via);
+    for (const edge of d.via) {
+      const f = fields[edge];
+      if (!field(f) || !('ref' in f)) throw Error('Expected reference: ' + d.on + '.' + edge);
+      visible.add(f.ref);
+      required.add(edge);
+      if (f.entityField) required.add(f.entityField);
+    }
+  }
+  if ('select' in d) {
+    if (!object(d.select)) throw Error('Invalid projection');
+    for (const [type, keys] of Object.entries(d.select)) {
+      names(keys);
+      const all = objects[type];
+      if (
+        !visible.has(type) ||
+        !object(all) ||
+        keys.some((k) => !Object.hasOwn(all, k)) ||
+        (type === d.on && [...required].some((k) => !keys.includes(k)))
+      )
+        throw Error('Invalid projection: ' + type);
+      for (const k of keys) {
+        const f = all[k];
+        if (field(f) && 'ref' in f && f.entityField && !keys.includes(f.entityField))
+          throw Error('Projected reference missing its entity field: ' + k);
+      }
+    }
+  }
+  if ('answer' in d) {
+    shape(d.answer);
+    if (!object(d.answer) || !Object.keys(d.answer).length) throw Error('Empty answer shape');
+  }
+  if ('intents' in d) {
+    if (!object(d.intents) || !Object.keys(d.intents).length) throw Error('Expected named intents');
+    for (const [name, params] of Object.entries(d.intents)) {
+      identifier(name);
+      shape(params);
+    }
+  }
+}
 
-// Validate untyped author input again at the trust boundary. Never dispatch on model-supplied URLs or SQL.
 export function validate(value: unknown): asserts value is Model {
   if (
     !object(value) ||
-    !exact(value, ['namespace', 'version', 'objects', 'decisions']) ||
-    !positive(value.version) ||
+    !subset(value, ['namespace', 'version', 'objects', 'decisions', 'shared']) ||
     !object(value.objects) ||
     !object(value.decisions) ||
     !Object.keys(value.objects).length
-  ) {
+  )
     throw Error('Expected a versioned model, objects and decisions');
-  }
+  if (!positive(value.version)) throw Error('Model version must be a positive safe integer');
   identifier(value.namespace);
+  const shared = 'shared' in value ? value.shared : [];
+  names(shared);
+  for (const name of shared)
+    if (!Object.hasOwn(value.objects, name)) throw Error('Unknown shared type: ' + name);
   for (const [type, fields] of Object.entries(value.objects)) {
     identifier(type);
     if (!object(fields)) throw Error('Invalid object: ' + type);
@@ -121,28 +208,39 @@ export function validate(value: unknown): asserts value is Model {
       identifier(key);
       if (identityFields.some((x) => x === key) || !field(f))
         throw Error('Invalid field: ' + type + '.' + key);
-      if ('ref' in f && !Object.hasOwn(value.objects, f.ref))
-        throw Error('Unknown reference: ' + type + '.' + key);
+      if (!('ref' in f)) continue;
+      if (!Object.hasOwn(value.objects, f.ref)) throw Error('Unknown reference: ' + type + '.' + key);
+      if (shared.includes(type) && !shared.includes(f.ref))
+        throw Error('Shared object cannot depend on entity data');
+      if (f.entityField) {
+        const target = fields[f.entityField];
+        if (shared.includes(f.ref) || !object(target) || !exact(target, ['type']) || target.type !== 'int')
+          throw Error('Expected a required entity field for ' + key);
+      }
     }
   }
   for (const [name, d] of Object.entries(value.decisions)) {
     identifier(name);
-    if (
-      !object(d) ||
-      Object.keys(d).some((k) => !['on', 'via', 'intent'].includes(k)) ||
-      typeof d.on !== 'string' ||
-      !Object.hasOwn(value.objects, d.on)
-    )
-      throw Error('Invalid decision: ' + name);
-    if (Object.hasOwn(d, 'intent')) identifier(d.intent);
-    if (!Object.hasOwn(d, 'via')) continue;
-    const fields = value.objects[d.on];
-    if (!object(fields) || !Array.isArray(d.via) || new Set(d.via).size !== d.via.length)
-      throw Error('Invalid links: ' + name);
-    for (const key of d.via) {
-      identifier(key);
-      const f = fields[key];
-      if (!field(f) || !('ref' in f)) throw Error('Expected a reference: ' + d.on + '.' + key);
-    }
+    checkDecision(d, value.objects);
   }
+}
+
+export function canonical(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canonical);
+  if (object(v))
+    return Object.fromEntries(
+      Object.keys(v)
+        .sort()
+        .map((k) => [k, canonical(v[k])]),
+    );
+  return v;
+}
+export function digestOf(value: unknown): string {
+  return createHash('sha256')
+    .update(JSON.stringify(canonical(value)))
+    .digest('hex');
+}
+export function modelDigest(model: Model): string {
+  validate(model);
+  return digestOf(model);
 }

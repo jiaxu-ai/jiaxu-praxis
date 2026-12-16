@@ -15,9 +15,10 @@ npm ci --ignore-scripts
 npm test
 npm run demo
 npm run demo:maintenance
+npm run demo:replay
 ```
 
-The first demo compares four cases. The second checks a fictional machine's counter against a review interval. Both use invented data for software tests. They make no claims about acceptable tolerances or operating procedures at an actual facility.
+The first demo compares four decisions. The second checks a fictional counter. The third archives three simulated inspection inputs, then verifies that each reproduces its own result. All use invented data for software tests. They make no claims about acceptable tolerances or operating procedures at an actual facility.
 
 | Result | Question it answers | Example |
 | --- | --- | --- |
@@ -37,7 +38,9 @@ node examples/first-article.ts sample | node examples/first-article.ts preview
 
 The adapter fixes the evaluation time and grant for reproducibility. Edit `subject.measured_um` in the sample to try 20010, 20011 or null. A null field is unknown. Zero is a reading.
 
-The returned evidence identifies the subject and each related row, including their scope, revision and reference path. A proposal carries a declared intent name and a reason. Only an authorized host can turn a proposal into an operation.
+The returned evidence identifies the subject and each related row, including their scope, revision and reference path. A proposal carries one declared intent and its typed params. Use value or code to consume results and keep reason for display. Each simulation binds the normalized input, model digest, evaluation time and rule version in its trace. Only an authorized host can turn a proposal into an operation.
+
+The API uses IR format 2. See [the upgrade notes](docs/architecture.md#upgrading-the-draft-and-testing) for changes to grants, result payloads and versioned rule bindings. See [the cross-plant example](test/scope.test.ts) for tenant-wide records, optional references and narrowly scoped delegation.
 
 ## From one declaration to three artifacts
 

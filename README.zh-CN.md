@@ -15,6 +15,7 @@ npm ci --ignore-scripts
 npm test
 npm run demo
 npm run demo:maintenance
+npm run demo:replay
 ```
 
 | 返回值 | 表达的判断 | 示例 |
@@ -36,6 +37,8 @@ node examples/first-article.ts sample | node examples/first-article.ts preview
 ```
 
 第一条命令只描述这次任务要用的模型。第二条输出试算结论和证据引用。把输入的 `subject.measured_um` 改成 20010、20011 或 null，可以观察单项符合、复测提议和补证三种结果。把实测记录的图样版次改成另一版，会得到拒绝结果。
+
+[回放示例](examples/replay.ts)对同一记录分别改变读数和规格上限，保存三份快照，逐份验证试算结果。每个输出都标记为 simulation。程序读取 value、code 或 intent 与 params，reason 只用于说明。见[跨厂引用示例](test/scope.test.ts)和[第 2 版中间表示的升级说明](docs/architecture.zh-CN.md)。
 
 ## 看一份模型怎样生成代码与表结构
 

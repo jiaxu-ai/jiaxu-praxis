@@ -43,38 +43,50 @@ Start with one package. Keep a concept in its application until more than one sc
 
 ## Contract
 
-**Data.** A model has a namespace and a positive integer version. Each object has a name. A row has a tenant, an isolation unit within the tenant, an ID and an opaque revision. Identity columns use positive safe integers. Other fields support text, safe integers, booleans, calendar dates and instants with an explicit time offset. Nullable fields must still be present. Units are application conventions. The inspection example uses integer micrometres.
+A fictional job at one plant uses a shared drawing and a production slot at a second plant. Three different questions arise. Who owns a record? Which record does the reference name? Which evidence may this actor use for this decision?
 
-**Relationships.** A reference names an existing object type. A decision specifies its subject in `on` and the direct references it consumes in `via`. Each listed reference must resolve to one matching record in the subject's scope. Multiple paths to the same identity must agree on revision and values. A relationship that needs its own quantity, time or owner can be modeled as an object. This version does not traverse arbitrary graphs.
+| Record | Stored identity | Preview boundary |
+| --- | --- | --- |
+| Default | tenant_id, entity_id, id | The subject must match the grant and revision. Ordinary references stay in its entity. |
+| Shared drawing | tenant_id, id | Name the type in shared. Its rows omit entity_id. Shared rows cannot point to entity-local data. Read permissions still apply. |
+| Slot in another plant | tenant_id, target entity, id | The reference names a required positive integer column with entityField. The host must additionally grant the exact via field, target entity_id, id and revision for a different entity. |
 
-**Logic.** A reviewed TypeScript function receives frozen copies of the validated facts and an evaluation time. Reference types alone cannot establish semantic correctness. The example rule checks the drawing revision and feature even after the foreign key resolves.
+See the [scope tests](../test/scope.test.ts). Nothing crosses tenants. One entity ID never grants access to a whole plant.
 
-**Proposals.** A query has three possible outcomes, `answer`, `need` and `deny`. Declaring an `intent` also permits `propose` for that one name. Runtime checks reject unexpected output fields or undeclared intents. Treat `reason` as display text. Never interpret it as a command.
+A reference is required by default. For a nullable reference on a requested path, a null ID and a null link reach the rule together. A present ID with a null link needs more evidence. A null ID paired with an object, or an unrelated target, is refused. Do not represent withheld data as null. Paths to the same identity must agree on revision and values. A relationship with its own quantity, time or owner can be modeled as an object.
 
-### Compilation
+Each decision declares its subject in `on` and its direct references in `via`. The optional `select` map narrows the fields for each participating type. Identity, version and the keys required to resolve requested links remain mandatory. Discovery, generated fact types and runtime validation share that projection. Without a selection, the entire declared field set is required. The host must authorize every field and supply exactly the selected snapshot. It also establishes whether an aggregate covers the entire relevant population.
 
-The [compiler](../src/compiler.ts) strips types and parses a literal default export. It rejects calls, spread properties, computed keys, duplicate fields and additional executable statements. It does not import candidate files. Run the TypeScript checker separately for application types. The three artifacts are deterministic for a given compiler version and model.
+### Results that programs can use
 
-The generated DDL creates tables first, then primary keys, scoped foreign keys and indexes. It checks references immediately by default. To insert mutually required records in a single transaction, the caller can explicitly defer constraint checks until commit. DDL targets a new schema. Existing database upgrades, read isolation and authorization belong to the application.
+| Kind | Machine-readable fields | Example |
+| --- | --- | --- |
+| answer | A matching value object for an answer shape, otherwise a code | At 349 and 350 cycles the review_due flag changes from false to true. |
+| need | code | missing_measurement, counter_reset |
+| deny | code | feature_mismatch, reference_not_granted |
+| propose | One declared intent with its flat params | request_remeasurement carries a reading and a feature identifier. |
+
+Keep `reason` for people. Never parse it to route an operation. Only a decision with `intents` can propose anything. Each key selects its own parameter shape. Runtime checks reject missing or additional keys, nested values and non-finite numbers. The proposal check rejects explicit address forms while allowing identifiers such as D:03. Treat every string as data. The host still owns quantities, units, arithmetic limits and business invariants. See [typed alternatives and bounded estimates](../test/contracts.test.ts).
+
+### Compilation and storage
+
+The [compiler](../src/compiler.ts) strips types and parses literal data without importing candidate modules. It rejects calls, computed properties, spreads, duplicates and arbitrary arithmetic. It recognizes negative safe integer literals, but a model version must be positive. The model digest covers the canonical definition. Reordering field declarations preserves the digest and the key order visible to a rule. Run tsc separately to check host code.
+
+The [PostgreSQL adapter](../src/postgres.ts) applies database-specific naming limits to schemas, tables and columns. DDL creates tables, primary keys, scoped foreign keys and indexes in order. Foreign keys check immediately unless deferred explicitly inside a transaction. They do not authorize reads. Existing database upgrades remain a host concern.
+
+- Calendar dates carry no time. An instant requires a time zone, an offset of at most ±14:00 and at most three fractional digits. Normalize to UTC milliseconds for comparisons and hashing. Call `normalizeRow` on full records **before** binding parameters and reject undefined. It checks shape and precision only. PostgreSQL can round sub-microsecond input before a constraint sees it.
+- IDs are positive safe integers. Signed safe integers are valid data. A driver may return bigint as a string. Convert explicitly with range checks or use UTC and to_jsonb as in the [database tests](../test/postgres.ts). A shape error differs from an identity mismatch.
 
 ## Trust boundary
 
-1. The host authenticates the actor, verifies delegation, resolves visible facts and supplies a trusted clock. The [runtime](../src/runtime.ts) checks the host-supplied Grant against the namespace, version, decision, subject scope, ID, revision and expiry. It checks that the actor is present. It cannot verify the actor's identity or detect revocation on its own. Never use an agent-supplied grant.
-2. Discovery describes one granted decision and the declared fields of its subject and direct evidence types. Hosts must remove sensitive fields before granting access to a model. `describe` does not enforce per-field visibility.
-3. A failed precondition in the runtime returns no evidence. A rule's result carries the scoped record identities, revisions and reference paths used in the preview. Identifiers and reasons can themselves be sensitive. Apply disclosure rules to the response.
-4. A person can correct the facts, reject a proposal or ask for another preview. Persisting a draft is a write. Before executing anything, the host must recheck evidence, authority, approvals and idempotency. Reconcile uncertain external outcomes against receipts.
-5. For replay, retain the model, rule implementation and dependency versions, inputs, scope and evaluation time. The digest covers the canonical declaration only. It does not authenticate rules or snapshots. One operator override does not authorize a permanent change in policy.
+The host authenticates the actor, checks revocation and field visibility, selects a reviewed rule and supplies the evaluation clock. The [runtime](../src/runtime.ts) matches a Grant to the subject, scope, revision, decision, model namespace, version, digest, rule version and expiry. The cutoff is exclusive. A Grant and a rule binding must never come from an agent request.
 
-Host functions are ordinary trusted code. Freezing inputs does not prevent a closure from accessing ambient state. This preview provides no sandbox, identity provider, autonomous learning loop or external transaction processor.
+Every response is marked `simulation`. A validated rule result carries evidence paths and a trace with decision, model digest, rule version, evaluation time and a digest of the normalized input. Preflight refusals and invalid outputs have an empty evidence list and null trace. The [replay example](../examples/replay.ts) archives synthetic facts and the historical context. Different hypothetical readings or limits have different input digests even when the underlying revision labels match.
 
-## Acceptance checks
+A digest cannot reconstruct a snapshot. Store the protected facts or reproducible baseline and changes, policy context, code and dependencies for replay. Historical grants never authorize new operations. A version label cannot authenticate a function. Hosts must bind each version immutably to reviewed code. Freezing arguments does not sandbox a closure. The host must recheck permission, evidence, approvals and idempotency before a real action and reconcile uncertain results against receipts.
 
-| Area | What the tests establish |
-| --- | --- |
-| Compilation | Equivalent declarations produce identical artifacts. A changed field alters generated contracts. The CLI detects drift without overwriting edits. |
-| Inspection | Inclusive limits, missing evidence, future dates, drawing mismatches and proposals have distinct outcomes. No feature test releases a part. |
-| Maintenance | A missing or decreasing counter needs review. Reaching the review point returns a read-only answer. |
-| Isolation | Tenant or entity mismatches cannot satisfy references. Conflicting duplicate evidence stops the rule. |
-| Storage | A changed model produces a new column in a separate schema. Complete cyclic inserts succeed and incomplete transactions fail. |
+## Upgrading the draft and testing
 
-Run the checks described in the [quick start](../README.md). Passing software tests establishes the behavior of these fixtures. Operational use needs independent validation against the target process.
+IR format 2 replaces singular `intent` with a map of `intents`. Use an empty parameter shape and empty params for a parameterless proposal. Declare an answer shape or return a stable answer code. Pass a versioned rule binding to preview, regenerate contracts and renew grants. This release introduces no migration framework, workflow service, scripting sandbox or general graph engine.
+
+Follow the [quick start](../README.md). Acceptance checks include deterministic compilation, drift detection, precision across a database round trip, scope and reference errors, typed results and replay. A [public source check](../scripts/check-public.mjs) runs before dependency installation. These tests cover invented fixtures. Applications must validate real processes independently.
