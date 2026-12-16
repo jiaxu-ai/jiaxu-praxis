@@ -1,0 +1,58 @@
+{
+  "name": "@jiaxu/modeling",
+  "version": "0.1.0",
+  "description": "Praxis compiles TypeScript object models into verifiable contracts and previews scoped decisions.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24.12"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md",
+    "README.zh-CN.md",
+    "docs",
+    "CONTRIBUTING.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./compiler": {
+      "types": "./dist/compiler.d.ts",
+      "default": "./dist/compiler.js"
+    }
+  },
+  "bin": {
+    "jx-model": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "example": "node dist/cli.js compile examples/first-article.model.ts build/first-article && node dist/cli.js compile examples/maintenance.model.ts build/maintenance",
+    "test": "npm run build && npm run example && npm run check:artifacts && tsc -p tsconfig.check.json && node --test test/*.test.ts",
+    "prepack": "npm run build",
+    "test:pg": "npm run build && npm run example && node test/postgres.ts",
+    "demo": "npm run build && npm run example && node examples/first-article.ts",
+    "check:artifacts": "node dist/cli.js check examples/first-article.model.ts build/first-article && node dist/cli.js check examples/maintenance.model.ts build/maintenance",
+    "demo:maintenance": "npm run build && npm run example && node examples/maintenance.ts",
+    "demo:replay": "npm run build && npm run example && node examples/replay.ts"
+  },
+  "dependencies": {
+    "acorn": "8.19.2"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jiaxu-ai/jiaxu-praxis.git"
+  },
+  "homepage": "https://github.com/jiaxu-ai/jiaxu-praxis#readme",
+  "bugs": {
+    "url": "https://github.com/jiaxu-ai/jiaxu-praxis/issues"
+  }
+}
