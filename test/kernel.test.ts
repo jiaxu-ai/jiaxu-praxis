@@ -1,0 +1,212 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { describe, preview, type Grant } from '@jiaxu/modeling';
+import { compile } from '@jiaxu/modeling/compiler';
+import { demo, specification, grant, reading, inspect, at } from '../examples/first-article.ts';
+import { model, digest, type Rules } from '../build/first-article/contract.ts';
+
+const source = readFileSync(new URL('../examples/first-article.model.ts', import.meta.url), 'utf8');
+// Test mutations target the canonical JSON of the model, independent of the author's formatting.
+const literal = 'export default ' + JSON.stringify(model);
+const input = { subject: reading, links: { specification_id: specification } };
+const run = (facts: unknown, permit: Grant = grant) =>
+  preview(model, 'inspect', permit, at, facts, inspect);
+test('definition compiles reproducibly, fields drive both SQL and row types', () => {
+  const built = compile(source);
+  assert.deepEqual(compile('// harmless formatting\n' + source), built);
+  assert.equal(built.digest, digest);
+  assert.deepEqual(JSON.parse(built.ir).model, model);
+  assert.match(built.sql, /FOREIGN KEY \(tenant_id, entity_id, "specification_id"\)/);
+  const change = compile(
+    literal.replace('"specification_id":', '"operation_no":{"type":"text"},"specification_id":'),
+  );
+  assert.notEqual(change.digest, digest);
+  assert.match(change.sql, /"operation_no" text NOT NULL/);
+  assert.match(change.types, /"operation_no"/);
+});
+test('forward and cyclic links compile after tables', () => {
+  const cycle = compile(
+    literal.replace('"specification":{', '"specification":{"reading_id":{"ref":"reading"},'),
+  );
+  assert.ok(cycle.sql.indexOf('ALTER TABLE') > cycle.sql.lastIndexOf('CREATE TABLE'));
+});
+for (const [title, from, to] of [
+  ['missing object', '"ref":"specification"', '"ref":"other"'],
+  ['reserved identity', '"drawing_ref":', '"tenant_id":'],
+  ['duplicate key', '"drawing_ref":', '"drawing_ref":{"type":"int"},"drawing_ref":'],
+  ['unsupported type', '"type":"text"', '"type":"number"'],
+  ['undeclared evidence', '"via":["specification_id"]', '"via":["measured_on"]'],
+  ['computed code', '"drawing_ref":{"type":"text"}', '"drawing_ref":getFields()'],
+  ['effect binding', '"on":"reading"', '"on":"reading","execute":"external"'],
+  ['a second statement', 'export default', 'throw Error("not executed"); export default'],
+  ['unsafe SQL name', '"namespace":"machining"', '"namespace":"two words"'],
+] as const)
+  test('reject ' + title, () => {
+    const changed = literal.replace(from, to);
+    assert.notEqual(changed, literal);
+    assert.throws(() => compile(changed));
+  });
+test('first article: include both tolerance edges, never confuse an item with a release', () => {
+  for (const measured_um of [19990, 19991, 20000, 20010])
+    assert.equal(demo({ ...reading, measured_um }).kind, 'answer');
+  for (const measured_um of [19989, 20011]) assert.equal(demo({ ...reading, measured_um }).kind, 'propose');
+  assert.equal(demo({ ...reading, measured_um: 0 }).kind, 'propose');
+  assert.equal(demo({ ...reading, measured_um: null }).kind, 'need');
+  assert.equal(demo({ ...reading, gauge_valid_at_measurement: null }).kind, 'need');
+  assert.equal(demo({ ...reading, gauge_valid_at_measurement: false }).kind, 'deny');
+  assert.equal(demo({ ...reading, feature: 'D07' }).kind, 'deny');
+  assert.equal(demo({ ...reading, drawing_ref: 'DEMO-PLATE/B' }).kind, 'deny');
+  assert.equal(demo(reading, { ...specification, upper_um: 19989 }).kind, 'deny');
+});
+test('replay is deterministic and does not change evidence', () => {
+  const before = structuredClone(input);
+  assert.deepEqual(demo(), demo());
+  assert.deepEqual(
+    demo().evidence.map((e) => e.object),
+    ['reading', 'specification'],
+  );
+  assert.deepEqual(input, before);
+});
+test('missing or mismatched evidence never reaches a rule', () => {
+  let calls = 0;
+  for (const facts of [
+    {},
+    { ...input, links: {} },
+    { ...input, links: { specification_id: { ...specification, id: 99 } } },
+    { ...input, links: { specification_id: { ...specification, entity_id: 22 } } },
+    { ...input, links: { specification_id: { ...specification, tenant_id: 20 } } },
+    { ...input, subject: { ...reading, unexpected: 'private' } },
+    { ...input, subject: { ...reading, measured_on: '2026-02-30' } },
+    { ...input, subject: { ...reading, gauge_valid_at_measurement: 0 } },
+  ]) {
+    const verdict = preview(model, 'inspect', grant, at, facts, (f, t) => {
+      calls++;
+      return inspect(f, t);
+    });
+    assert.ok(verdict.kind === 'deny' || verdict.kind === 'need');
+  }
+  assert.equal(calls, 0);
+});
+test('deny wrong tenant, actor, model, object, expired grant or stale snapshot', () => {
+  for (const patch of [
+    { actor: '' },
+    { tenant_id: 99 },
+    { entity_id: 7 },
+    { id: 12 },
+    { version: 2 },
+    { namespace: 'elsewhere' },
+    { decision: 'lookup' },
+    { expiresMs: at },
+  ]) {
+    assert.equal(run(input, { ...grant, ...patch }).kind, 'deny');
+  }
+  assert.equal(run(input, { ...grant, revision: 'r3' }).kind, 'need');
+});
+test('read-only decisions cannot propose and no result can supply executable fields', () => {
+  const read = { ...grant, decision: 'lookup' };
+  const facts = { subject: reading, links: {} };
+  const answer: Rules['lookup'] = () => ({ kind: 'answer', reason: 'received' });
+  assert.equal(preview(model, 'lookup', read, at, facts, answer).kind, 'answer');
+  const illegal: Rules['lookup'] = () => ({
+    // @ts-expect-error query has no declared intent
+    kind: 'propose',
+    intent: 'request_remeasurement',
+    reason: 'x',
+  });
+  assert.equal(preview(model, 'lookup', read, at, facts, illegal).kind, 'deny');
+  // @ts-expect-error execution is not an available intent
+  const wrong: Rules['inspect'] = () => ({ kind: 'propose', intent: 'release_batch', reason: 'x' });
+  assert.equal(preview(model, 'inspect', grant, at, input, wrong).kind, 'deny');
+  assert.equal(
+    preview(model, 'lookup', read, at, facts, () => ({ kind: 'answer', reason: 'ok', other: 300 })).kind,
+    'deny',
+  );
+});
+test('inputs are frozen copies', () => {
+  preview(model, 'inspect', grant, at, input, (facts, now) => {
+    assert.ok(Object.isFrozen(facts.subject) && Object.isFrozen(facts.links.specification_id));
+    assert.notEqual(facts.subject, reading);
+    assert.notEqual(facts.links.specification_id, specification);
+    assert.equal(Object.isFrozen(reading), false);
+    return inspect(facts, now);
+  });
+});
+
+test('discovery exposes one granted capability without record values or handlers', () => {
+  const query = describe(model, 'lookup', { ...grant, decision: 'lookup' }, at);
+  assert.deepEqual(Object.keys(query?.objects ?? {}), ['reading']);
+  assert.ok(query && !('intent' in query));
+  assert.equal(describe(model, 'lookup', grant, at), undefined);
+  assert.equal(describe(model, 'inspect', grant, grant.expiresMs), undefined);
+  const description = describe(model, 'inspect', grant, at);
+  assert.equal(description?.intent, 'request_remeasurement');
+  assert.doesNotMatch(JSON.stringify(description), /DEMO-PLATE|demo-inspector|http:|operationId/);
+});
+
+test('future readings require verification in the example factory calendar', () => {
+  const firstMinute = Date.parse('2026-12-14T16:00:00Z');
+  assert.equal(preview(model, 'inspect', grant, firstMinute - 1, input, inspect).kind, 'need');
+  assert.equal(preview(model, 'inspect', grant, firstMinute, input, inspect).kind, 'propose');
+  assert.equal(demo({ ...reading, measured_on: '2027-01-01', measured_um: 20000 }).kind, 'need');
+});
+
+test('two roles for one fixture must see consistent data and preserve both evidence paths', () => {
+  const cell = {
+    namespace: 'machining',
+    version: 1,
+    objects: {
+      setup: { planned_id: { ref: 'fixture' }, actual_id: { ref: 'fixture' } },
+      fixture: { label: { type: 'text' } },
+    },
+    decisions: { inspect: { on: 'setup', via: ['planned_id', 'actual_id'] } },
+  } as const;
+  const scope = { tenant_id: 12, entity_id: 3 };
+  const subject = { ...scope, id: 73, revision: 'r2', planned_id: 9, actual_id: 9 };
+  const fixture = { ...scope, id: 9, revision: 'v1', label: 'FIX-9' };
+  let calls = 0;
+  const check = (actual: typeof fixture) =>
+    preview(
+      cell,
+      'inspect',
+      grant,
+      at,
+      { subject, links: { planned_id: fixture, actual_id: actual } },
+      () => {
+        calls++;
+        return { kind: 'answer', reason: 'Checked.' };
+      },
+    );
+  for (const change of [{ revision: 'v2' }, { label: 'FIX-10' }]) {
+    const result = check({ ...fixture, ...change });
+    assert.equal(result.kind, 'need');
+    assert.equal(result.reason, 'conflicting_evidence');
+  }
+  assert.equal(calls, 0);
+  const result = check({ ...fixture });
+  assert.equal(result.kind, 'answer');
+  assert.deepEqual(result.evidence, [
+    { ...scope, object: 'setup', via: null, id: 73, revision: 'r2' },
+    { ...scope, object: 'fixture', via: 'planned_id', id: 9, revision: 'v1' },
+    { ...scope, object: 'fixture', via: 'actual_id', id: 9, revision: 'v1' },
+  ]);
+});
+
+test('a self reference cannot contradict the subject', () => {
+  const m = {
+    namespace: 'machining',
+    version: 1,
+    objects: { part: { parent_id: { ref: 'part' } } },
+    decisions: { inspect: { on: 'part', via: ['parent_id'] } },
+  } as const;
+  const subject = { tenant_id: 12, entity_id: 3, id: 73, revision: 'r2', parent_id: 73 };
+  const result = preview(
+    m,
+    'inspect',
+    grant,
+    at,
+    { subject, links: { parent_id: { ...subject, revision: 'r1' } } },
+    () => assert.fail('inconsistent snapshot reached the rule'),
+  );
+  assert.equal(result.reason, 'conflicting_evidence');
+});
