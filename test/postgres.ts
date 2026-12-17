@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { demo } from '../examples/first-article.ts';
 import type { Rows } from '../build/first-article/contract.ts';
-import { preview, normalizeRow } from '@jiaxu/modeling';
+import { instantToUs, preview, normalizeRow } from '@jiaxu/modeling';
 import { compile, readModel } from '@jiaxu/modeling/compiler';
 
 const db = 'model_test_' + randomUUID().replaceAll('-', '');
@@ -149,7 +149,7 @@ try {
     INSERT INTO planning_demo.slot VALUES (7,1,31,'a'),(7,2,32,'b'),(8,2,33,'c');
     INSERT INTO planning_demo.job
         (tenant_id,entity_id,id,revision,specification_id,site_id,slot_id,local_slot_id,due,sampled_at)
-      VALUES (7,1,41,'r1',21,2,32,31,'2026-12-15','2026-12-15T23:59:59.999+08:00'),
+      VALUES (7,1,41,'r1',21,2,32,31,'2026-12-15','2026-12-15T23:59:59.999999+08:00'),
              (7,2,42,'r2',21,2,NULL,NULL,NULL,NULL),
              (7,1,43,'r3',NULL,2,NULL,NULL,NULL,NULL);
   `);
@@ -168,7 +168,6 @@ try {
       reject(`UPDATE planning_demo.job SET ${column}='${invalid}' WHERE id=41`, '23514');
     }
   }
-  reject("UPDATE planning_demo.job SET sampled_at='2026-12-15T15:59:59.999999Z' WHERE id=41", '23514');
   // Driver bigint decoding may return strings. JSON output preserves the
   // safe integer columns as numbers. Use UTC at the read boundary. Validate
   // incoming precision before PostgreSQL rounds beyond six fractional digits.
@@ -188,10 +187,11 @@ try {
     slot_id: 32,
     local_slot_id: 31,
     due: '2026-12-15',
-    sampled_at: '2026-12-15T23:59:59.999+08:00',
+    sampled_at: '2026-12-15T23:59:59.999999+08:00',
   };
-  assert.deepEqual(row, { ...original, sampled_at: '2026-12-15T15:59:59.999+00:00' });
-  const boundary = Date.parse('2026-12-15T16:00:00Z');
+  assert.deepEqual(row, { ...original, sampled_at: '2026-12-15T15:59:59.999999+00:00' });
+  const boundary = instantToUs('2026-12-15T16:00:00Z');
+  assert.ok(boundary !== undefined);
   const review = (subject: unknown) =>
     preview(
       scoped,
@@ -207,30 +207,56 @@ try {
         decision: 'pg_review',
         modelDigest: generated.digest,
         ruleVersion: 'v1',
-        expiresMs: boundary + 1000,
+        expiresUs: boundary + 1_000_000,
       },
       boundary,
       { subject, links: {} },
       {
         version: 'v1',
-        decide: ({ subject }) => ({
-          kind: 'answer',
-          code: subject.sampled_at && Date.parse(subject.sampled_at) < boundary ? 'before' : 'after',
-          reason: 'Comparison with the shift boundary.',
-        }),
+        decide: ({ subject }, nowUs) => {
+          const sampled = subject.sampled_at ? instantToUs(subject.sampled_at) : undefined;
+          return {
+            kind: 'answer',
+            code: sampled !== undefined && sampled < nowUs ? 'before' : 'after',
+            reason: 'Comparison with the shift boundary.',
+          };
+        },
       },
     );
   const normalized = normalizeRow(scoped, 'job', original);
-  assert.equal(normalized?.sampled_at, '2026-12-15T15:59:59.999Z');
+  assert.equal(normalized?.sampled_at, '2026-12-15T15:59:59.999999Z');
   assert.deepEqual(normalizeRow(scoped, 'job', row), normalized);
-  assert.equal(
-    normalizeRow(scoped, 'job', { ...original, sampled_at: '2026-12-15T15:59:59.999999999Z' }),
-    undefined,
-  );
+  for (const precision of ['2026-12-15T15:59:59.9999999Z', '2026-12-15T15:59:59.999999999Z']) {
+    assert.equal(normalizeRow(scoped, 'job', { ...original, sampled_at: precision }), undefined);
+  }
+  for (const [input, output, canonical] of [
+    [
+      '2026-12-15T15:59:59.000500Z',
+      '2026-12-15T15:59:59.0005+00:00',
+      '2026-12-15T15:59:59.000500Z',
+    ],
+    [
+      '2026-12-15T15:59:59.000001Z',
+      '2026-12-15T15:59:59.000001+00:00',
+      '2026-12-15T15:59:59.000001Z',
+    ],
+  ] as const) {
+    const value: unknown = JSON.parse(
+      sql(`SET TIME ZONE 'UTC'; SELECT to_jsonb('${input}'::timestamptz);`),
+    );
+    assert.equal(value, output);
+    assert.equal(
+      normalizeRow(scoped, 'job', { ...original, sampled_at: value })?.sampled_at,
+      canonical,
+    );
+  }
   const readBack = review(row);
   assert.equal(readBack.kind, 'answer');
   assert.equal(readBack.code, 'before');
   assert.deepEqual(readBack, review(original));
+  const atBoundary = review({ ...original, sampled_at: '2026-12-15T16:00:00.000000Z' });
+  assert.equal(atBoundary.kind, 'answer');
+  assert.equal(atBoundary.code, 'after');
   assert.equal(review({ ...original, sampled_at: '2026-12-15T15:59:59.999999999Z' }).kind, 'deny');
   assert.equal(sql('SELECT count(*) FROM planning_demo.job;'), '3');
   assert.equal(

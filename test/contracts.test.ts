@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   describe,
+  instantToUs,
   normalizeRow,
   modelDigest,
   preview,
@@ -31,7 +32,7 @@ test('hypotheses preserve the source references but have distinct replay inputs'
       (r) =>
         r.mode === 'simulation' &&
         r.trace?.modelDigest === digest &&
-        r.trace.evaluatedAtMs === at &&
+        r.trace.evaluatedAtUs === at &&
         r.trace.ruleVersion === grant.ruleVersion,
     ),
   );
@@ -183,7 +184,7 @@ test('model rejects invalid scope, nullability, projection and output declaratio
     assert.throws(() => validate({ ...model, ...change }));
 });
 
-test('reject unrepresentable instants before SQL and normalize equivalent offsets', () => {
+test('accept microsecond instants, normalize offsets and reject invalid precision', () => {
   const observations = {
     namespace: 'factory',
     version: 1,
@@ -192,21 +193,137 @@ test('reject unrepresentable instants before SQL and normalize equivalent offset
   } as const;
   const record = { tenant_id: 1, entity_id: 2, id: 3, revision: 'v1', offset_um: -10 };
   const normalize = (time: string) => normalizeRow(observations, 'sample', { ...record, time });
-  const expected = '2026-12-15T15:59:59.999Z';
-  for (const value of [expected, '2026-12-15T23:59:59.999+08:00', '2026-12-15T10:59:59.999-05:00'])
-    assert.equal(normalize(value)?.time, expected);
-  assert.equal(normalize('2026-12-15T16:00:00Z')?.time, '2026-12-15T16:00:00.000Z');
+  const expected = '2026-12-15T15:59:59.999999Z';
   for (const value of [
+    expected,
+    '2026-12-15T23:59:59.999999+08:00',
+    '2026-12-15T10:59:59.999999-05:00',
+    '2026-12-15T15:59:59.999999+00:00',
+  ])
+    assert.equal(normalize(value)?.time, expected);
+  for (const [value, canonical] of [
+    ['2026-12-15T16:00:00Z', '2026-12-15T16:00:00.000000Z'],
+    ['2026-12-15T15:59:59.0001Z', '2026-12-15T15:59:59.000100Z'],
+    ['2026-12-15T15:59:59.5Z', '2026-12-15T15:59:59.500000Z'],
+    ['2026-12-15T17:00:00.0005+08:00', '2026-12-15T09:00:00.000500Z'],
+    ['2024-02-29T23:59:59.999999+08:00', '2024-02-29T15:59:59.999999Z'],
+    ['2000-02-29T00:00:00Z', '2000-02-29T00:00:00.000000Z'],
+    ['0001-01-01T00:00:00Z', '0001-01-01T00:00:00.000000Z'],
+    ['9999-12-31T23:59:59.999999Z', '9999-12-31T23:59:59.999999Z'],
+  ] as const)
+    assert.equal(normalize(value)?.time, canonical, value);
+  for (const value of [
+    '2026-12-15T15:59:59.9999999Z',
     '2026-12-15T15:59:59.999999999Z',
-    '2026-12-15T15:59:59.0001Z',
+    '2026-12-15T15:59:59.0000001Z',
     '2026-12-15T16:00:00+19:00',
     '2026-12-15T16:00:00+14:01',
+    '2026-12-15T16:00:00-14:01',
     '2026-02-30T00:00:00Z',
+    '2026-02-29T00:00:00Z',
+    '1900-02-29T00:00:00Z',
     '2026-12-15T16:00:00',
+    '0000-01-01T00:00:00Z',
     '0001-01-01T00:00:00+01:00',
     '9999-12-31T23:59:59-01:00',
+    '2026-12-15T24:00:00Z',
   ])
     assert.equal(normalize(value), undefined, value);
+});
+
+test('instantToUs returns UTC microsecond epochs and enforces the safe integer range', () => {
+  assert.equal(instantToUs('1970-01-01T00:00:00Z'), 0);
+  assert.equal(instantToUs('1970-01-01T00:00:00.000001Z'), 1);
+  assert.equal(instantToUs('1969-12-31T23:59:59.999999Z'), -1);
+  const base = instantToUs('2026-12-15T09:00:00.000000Z');
+  assert.ok(base !== undefined);
+  assert.equal(instantToUs('2026-12-15T09:00:00.000500Z'), base + 500);
+  assert.equal(instantToUs('2026-12-15T09:00:00.0005Z'), base + 500);
+  assert.equal(instantToUs('2026-12-15T17:00:00.000500+08:00'), base + 500);
+  assert.equal(instantToUs('2026-12-15T09:00:00.000501Z'), base + 501);
+  assert.equal(instantToUs('2026-12-15T09:00:00.0005000Z'), undefined);
+  assert.equal(instantToUs('0001-01-01T00:00:00Z'), undefined);
+  assert.equal(instantToUs('9999-12-31T23:59:59.999999Z'), undefined);
+});
+
+test('validity boundary distinguishes one microsecond and normalizes equivalent inputs', () => {
+  const expiring = {
+    namespace: 'expiry_demo',
+    version: 1,
+    objects: { promise: { valid_until: { type: 'instant' } } },
+    decisions: { check: { on: 'promise', answer: { valid: { type: 'bool' } } } },
+  } as const satisfies Model;
+  const boundary = instantToUs('2026-12-15T09:00:00.000500Z');
+  assert.ok(boundary !== undefined);
+  const subject = {
+    tenant_id: 1,
+    entity_id: 2,
+    id: 3,
+    revision: 'v1',
+    valid_until: '2026-12-15T17:00:00.000500+08:00',
+  };
+  const scope = {
+    tenant_id: 1,
+    entity_id: 2,
+    id: 3,
+    revision: 'v1',
+    actor: 'demo',
+    namespace: expiring.namespace,
+    version: 1,
+    decision: 'check',
+    modelDigest: modelDigest(expiring),
+    ruleVersion: 'v1',
+    expiresUs: boundary + 1_000_000,
+  };
+  const decide: Rule<typeof expiring, 'check'> = ({ subject: promise }, nowUs) => {
+    const validUntil = instantToUs(promise.valid_until);
+    return {
+      kind: 'answer',
+      value: { valid: validUntil !== undefined && nowUs < validUntil },
+      reason: 'Compare the current evaluation time with the validity cutoff.',
+    };
+  };
+  const check = (nowUs: number, validUntil = subject.valid_until) =>
+    preview(
+      expiring,
+      'check',
+      scope,
+      nowUs,
+      { subject: { ...subject, valid_until: validUntil }, links: {} },
+      { version: 'v1', decide },
+    );
+  for (const [nowUs, validUntil] of [
+    [boundary - 1, subject.valid_until],
+    [boundary, subject.valid_until],
+    [boundary + 1, subject.valid_until],
+    [boundary - 1, '2026-12-15T09:00:00.000499Z'],
+    [boundary, '2026-12-15T09:00:00.000499Z'],
+  ] as const) {
+    const result = check(nowUs, validUntil);
+    assert.equal(result.kind, 'answer');
+    assert.equal(
+      result.kind === 'answer' ? result.value.valid : undefined,
+      nowUs < (instantToUs(validUntil) ?? Number.NaN),
+    );
+  }
+  const before = check(boundary - 1);
+  const at = check(boundary);
+  const after = check(boundary + 1);
+  assert.deepEqual(
+    [
+      before.kind === 'answer' && before.value.valid,
+      at.kind === 'answer' && at.value.valid,
+      after.kind === 'answer' && after.value.valid,
+    ],
+    [true, false, false],
+  );
+  assert.equal(at.trace?.evaluatedAtUs, boundary);
+  const equivalent = check(boundary, '2026-12-15T09:00:00.000500Z');
+  assert.equal(equivalent.kind === 'answer' && equivalent.value.valid, false);
+  assert.equal(equivalent.trace?.inputDigest, at.trace?.inputDigest);
+  const nextUs = check(boundary - 1, '2026-12-15T09:00:00.000501Z');
+  assert.equal(nextUs.kind === 'answer' && nextUs.value.valid, true);
+  assert.notEqual(nextUs.trace?.inputDigest, before.trace?.inputDigest);
 });
 
 test('row format errors are distinct from an identity mismatch or a business refusal', () => {

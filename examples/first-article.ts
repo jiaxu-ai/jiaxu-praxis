@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { describe, preview, type Grant } from '@jiaxu/modeling';
+import { describe, instantToUs, preview, type Grant } from '@jiaxu/modeling';
 import { digest, model, type Rules, type Rows } from '../build/first-article/contract.ts';
 
 // Fictional demonstration only. The example factory uses a fixed UTC+08:00
@@ -10,8 +10,8 @@ const localDay = new Intl.DateTimeFormat('sv-SE', {
   month: '2-digit',
   day: '2-digit',
 });
-export const inspect: Rules['inspect'] = ({ subject, links }, nowMs) => {
-  if (subject.measured_on > localDay.format(nowMs))
+export const inspect: Rules['inspect'] = ({ subject, links }, nowUs) => {
+  if (subject.measured_on > localDay.format(Math.floor(nowUs / 1000)))
     return { kind: 'need', code: 'future_measurement', reason: 'Check the future measurement date.' };
   const spec = links.specification_id;
   if (
@@ -69,9 +69,9 @@ export const grant: Grant = {
   namespace: 'machining',
   version: 1,
   decision: 'inspect',
-  expiresMs: Date.parse('2026-12-15T11:00:00+08:00'),
+  expiresUs: instantToUs('2026-12-15T11:00:00+08:00')!,
 };
-export const at = Date.parse('2026-12-15T10:00:00+08:00');
+export const at = instantToUs('2026-12-15T10:00:00+08:00')!;
 export const reading: Rows['reading'] = {
   tenant_id: 12,
   entity_id: 3,

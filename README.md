@@ -40,7 +40,7 @@ The adapter fixes the evaluation time and grant for reproducibility. Edit `subje
 
 The returned evidence identifies the subject and each related row, including their scope, revision and reference path. A proposal carries one declared intent and its typed params. Use value or code to consume results and keep reason for display. Each simulation binds the normalized input, model digest, evaluation time and rule version in its trace. Only an authorized host can turn a proposal into an operation.
 
-The API uses IR format 2. See [the upgrade notes](docs/architecture.md#upgrading-the-draft-and-testing) for changes to grants, result payloads and versioned rule bindings. See [the cross-plant example](test/scope.test.ts) for tenant-wide records, optional references and narrowly scoped delegation.
+The API uses IR format 2 and UTC microsecond clocks. See [the upgrade notes](docs/architecture.md#upgrading-the-draft-and-testing) for changes to grants, result payloads and versioned rule bindings. See [the cross-plant example](test/scope.test.ts) for tenant-wide records, optional references and narrowly scoped delegation.
 
 ## From one declaration to three artifacts
 

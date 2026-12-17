@@ -29,8 +29,9 @@ function column(field: string, f: Field, entityKey: boolean): string {
   let check = '';
   if (type === 'bigint') check = integer(field, entityKey || 'ref' in f);
   if (type === 'date') check = field + " BETWEEN DATE '0001-01-01' AND DATE '9999-12-31'";
-  // Do not use timestamptz(3), which rounds before CHECK. PostgreSQL itself
-  // rounds beyond microseconds: reject excessive precision before binding.
+  // Instant precision is microseconds. Do not use timestamptz(3), which rounds
+  // before CHECK. PostgreSQL itself rounds beyond microseconds: reject
+  // excessive precision before binding.
   if (type === 'timestamptz')
     check =
       field +
@@ -38,7 +39,7 @@ function column(field: string, f: Field, entityKey: boolean): string {
       field +
       " < TIMESTAMPTZ '10000-01-01 00:00:00+00' AND " +
       field +
-      " = date_trunc('milliseconds', " +
+      " = date_trunc('microseconds', " +
       field +
       ", 'UTC')";
   return field + ' ' + type + required + (check ? ' CHECK (' + check + ')' : '');
