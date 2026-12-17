@@ -2,9 +2,31 @@
 
 [简体中文](README.zh-CN.md) · [Architecture and scope](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Executable models and Go](docs/executable-models.md)
 
-Praxis helps people and AI build and verify executable models of business operations. Define objects and rules in TypeScript, preview a proposed change on a copy of the facts, and generate native Go for supported decisions. The host controls real-world actions and records what happened.
+Praxis is a foundation for executable models of real operations, built for people and AI. This release defines objects and rules in TypeScript, previews a proposed change on a copy of the facts, and generates native Go for supported decisions. The host controls real-world actions and records what happened.
 
 For example, a synthetic inspection reports a reading of 20,011 µm against an upper limit of 20,010 µm. The example rule proposes a second measurement. No work order is created and no part is released or rejected.
+
+## Direction
+
+**Praxis — An AI-Native Framework for Executable World Models.** It gives people and AI general means to describe a real operation, express how it behaves, simulate state changes, verify decisions and evolve the model. Praxis ships only general mechanisms and fictional examples. An adopter keeps its industry objects, rules and real data.
+
+| Horizon | Goal |
+| --- | --- |
+| Now | A TypeScript modeling language, compiler and runtime contracts |
+| Next | One model source, generated code for several targets, simulation and verification of state changes |
+| Long term | An executable world model foundation for people and AI |
+
+This release is a first-stage prototype. The seven core capabilities stand as follows.
+
+| Capability | Available | Next |
+| --- | --- | --- |
+| Type system | Integers, booleans, text, dates, UTC microsecond instants, nullable values and references | Units, precision, business constraints |
+| Objects and relations | Objects, references, cross-scope references, explicit projections per decision | Richer and historical relations, set completeness. Read-only linked objects with identity and revision in the Go target |
+| Functions and constraints | Restricted pure decisions returning answer, need, deny or propose | Declared constraints. A need names the missing fact and who can supply it. An answer can carry the confirmable part next to the gap |
+| Actions and intents | Intent contracts. Transitions predict the state after a proposal | Changes written as increments, a typed apply function, and constraint checks on the resulting state |
+| Compiler and IR | Model IR, TypeScript contracts, DDL for an empty schema, a restricted Go target | IR for business logic. Bindings from model fields to existing authoritative data, so existing objects are imported rather than redefined |
+| Simulation and verification | Single-step preview, branches from one baseline, TS/Go comparison | Multi-step and time-based scenarios, hypothetical input marked apart from baseline evidence, predictions compared with observations |
+| Runtime interfaces | Authorized snapshots, evidence references, replay | Connection to real operations, authorization and feedback |
 
 ## Try it locally
 

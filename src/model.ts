@@ -199,12 +199,12 @@ function checkDecision(d: unknown, objects: Record<string, unknown>) {
     const scope = entityFields(fields as Model['objects'][string]);
     const projection = object(d.select) ? d.select[d.on] : undefined;
     for (const [intent, changes] of Object.entries(d.transitions)) {
-      const params = d.intents[intent];
+      const params = Object.hasOwn(d.intents, intent) ? d.intents[intent] : undefined;
       if (!object(params) || !object(changes) || !Object.keys(changes).length)
         throw Error('Unknown or empty transition: ' + intent);
       for (const [target, key] of Object.entries(changes)) {
-        const f = fields[target];
-        const v = isIdentifier(key) ? params[key] : undefined;
+        const f = Object.hasOwn(fields, target) ? fields[target] : undefined;
+        const v = isIdentifier(key) && Object.hasOwn(params, key) ? params[key] : undefined;
         if (
           !field(f) ||
           !field(v) ||

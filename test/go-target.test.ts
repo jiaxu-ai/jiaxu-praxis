@@ -52,20 +52,29 @@ test('Go compilation binds the model, reviewed rule, generated program and clock
   assert.equal(changed.manifest.modelDigest, manifest.modelDigest);
 });
 
-test('the generated decision checks integer inputs and arithmetic before using them', () => {
+test('the generated decision computes as JavaScript does and refuses as preview() does', () => {
   const { go } = compileGo(source, policy);
   assert.match(go, /PreviousCycles int64 `json:"previous_cycles"`/);
   assert.match(go, /Confirmed bool `json:"confirmed"`/);
-  assert.match(go, /x >= -9007199254740991 && x <= 9007199254740991/);
+  assert.match(go, /func safeInt\(x int64\) bool \{ return x >= -9007199254740991 && x <= 9007199254740991 \}/);
+  // The clock and every integer input are checked before the rule reads them, with preview()'s codes.
+  const read = go.indexOf('float64(s.ObservedUs) > float64(nowUs)');
+  assert.ok(go.indexOf('if !safeInt(nowUs) { return refuse("not_authorized") }') >= 0);
   for (const input of ['nowUs', 's.Cycles', 's.PreviousCycles', 's.ObservedUs']) {
-    const guard = go.indexOf('!safe(' + input + ')');
-    assert.ok(guard >= 0 && guard < go.indexOf('s.ObservedUs > nowUs'));
+    const guard = go.indexOf('!safeInt(' + input + ')');
+    assert.ok(guard >= 0 && guard < read, input);
   }
-  assert.doesNotMatch(go, /safe\(s\.Confirmed\)/);
-  assert.match(go, /(v\d+) := \(s\.Cycles - s\.PreviousCycles\)\s+if !safe\(\1\)/);
+  assert.match(go, /refuse\("invalid_subject_shape"\)/);
+  assert.doesNotMatch(go, /safe(Int)?\(s\.Confirmed\)/);
+  // Arithmetic is IEEE 754 double arithmetic. A computed output is checked like TS checks results.
+  const local = /(v\d+) := \(float64\(s\.Cycles\) - float64\(s\.PreviousCycles\)\)/.exec(go);
+  assert.ok(local);
+  const v = local[1]!;
+  assert.ok(go.includes('if !safe(' + v + ') { return refuse("invalid_result") }'));
+  assert.ok(go.includes('"elapsed": int64(' + v + ')'));
   for (const kind of ['need', 'deny', 'propose', 'answer']) assert.ok(go.includes('Kind:"' + kind + '"'));
   assert.match(go, /Intent:"request_review"/);
-  assert.match(go, /Code:"unsafe_integer"/);
+  assert.doesNotMatch(go, /unsafe_integer/);
 });
 
 test('a parameterless proposal survives JSON encoding and embedded BOM stays escaped in Go', () => {
@@ -138,7 +147,7 @@ test('unbounded arithmetic, coercion, free reads and calls cannot reach Go', () 
 
 test('numeric literals are checked before rounding can turn an invalid token into an integer', () => {
   const withNumber = (token: string) => rule('const limit = ' + token + ';' + answer);
-  assert.match(compileGo(source, withNumber('9007199254740991')).go, /int64\(9007199254740991\)/);
+  assert.match(compileGo(source, withNumber('9007199254740991')).go, /float64\(9007199254740991\)/);
   for (const token of ['1.00000000000000001', '1e0', '1e-400', '9007199254740992', '9007199254740993']) {
     assert.throws(() => compileGo(source, withNumber(token)), /numeric literal/);
     assert.throws(() => compileGo(source.replace('"version":1', '"version":' + token), policy), token);

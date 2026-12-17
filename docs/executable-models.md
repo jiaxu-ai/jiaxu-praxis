@@ -57,5 +57,15 @@ The manifest binds the model digest, exact rule source, emitted program before f
 
 - One flat object, one named decision and required integer or boolean fields. Resolve relationships and field permissions before projection. The general TypeScript runtime supports richer models.
 - A named exported arrow function with the exact parameters shown above. Use integer constants, integer comparisons, boolean operations, guard returns and a final literal result. Bind each addition or subtraction to a separate constant. Avoid calls, nested arithmetic, loops, mutation and implicit conversions.
-- Only declared results are accepted. Proposal parameters exclude text in this target. The compiler checks the shape and the generated code checks the safe integer range at every arithmetic step. JavaScript may round an unsafe intermediate even when the final value is in range. Prove arithmetic bounds for each rule, including intermediate results, and use differential tests. Equivalence remains unproven outside the checked input domain.
+- Only declared results are accepted. Proposal parameters exclude text in this target.
+- Go evaluates every addition, subtraction and comparison as an IEEE 754 double, step by step, exactly as JavaScript evaluates the TS rule. Both sides therefore reach the same decision for every input, including intermediates beyond 2^53. Like `preview()`, Go refuses an unsafe clock with `not_authorized`, an unsafe integer input with `invalid_subject_shape` and an unsafe integer result with `invalid_result`. Values that large do not occur in real counts or timestamps. A rule that relies on them is wrong in both languages alike.
+- The file declares `package policy`. Put each decision in its own Go package.
 - The new projection check requires an explicit `select` to list every participating type. Use `[]` for identity and revision alone. Discovery includes `positiveIntegers` and declared transitions. Numeric model literals and the example JSON adapter accept decimal integer notation only. Rebuild affected contracts and renew grants before adoption.
+
+## What the checks prove
+
+Comparing TS with Go shows only that the compiler preserved the rule. Both sides come from one source, so a wrong rule or a wrong transition passes that comparison unchanged. A downstream fault test mapped a transition to the wrong parameter: the regenerated code passed every TS/Go comparison and every expectation that left out `changes`. Write expected outcomes independently of both implementations, include the predicted `changes`, and keep examples where evidence is missing and where the rule must refuse. [test/go-parity.test.ts](../test/go-parity.test.ts) compiles, vets and runs the generated Go next to `preview()` this way.
+
+## A branch is not a snapshot
+
+A preview of a branch that applied earlier `changes` still cites the baseline revision in its evidence. Only `trace.inputDigest` differs. Before treating a result as a statement about current facts, compare that digest with the stored snapshot, or give each hypothetical branch its own revision in the grant. Simulated changes stay out of transactions: a host reloads the facts and decides again under its own locks.

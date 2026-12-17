@@ -70,17 +70,20 @@ export function compileGo(source: string, rule: string) {
   const types = new Map<string, Term>();
   const declarations: string[] = [];
   const used = new Set<string>();
-  const checked = ['nowUs'];
+  const integers: string[] = [];
   for (const [k, f] of Object.entries(inputs)) {
     if (!('type' in f) || f.nullable || (f.type !== 'int' && f.type !== 'bool') || used.has(name(k)))
       throw Error('Expected unique non-null integer or boolean input: ' + k);
     used.add(name(k));
-    const go = 's.' + name(k);
-    types.set(k, { kind: f.type, go });
+    const field = 's.' + name(k);
+    // Integers are evaluated as IEEE 754 doubles, exactly as the TS rule evaluates them.
+    types.set(k, { kind: f.type, go: f.type === 'int' ? 'float64(' + field + ')' : field });
     declarations.push(name(k) + ' ' + (f.type === 'bool' ? 'bool' : 'int64') + ' `json:"' + k + '"`');
-    if (f.type === 'int') checked.push(go);
+    if (f.type === 'int') integers.push(field);
   }
-  const body = parse(stripTypeScriptTypes(rule), { ecmaVersion: 'latest', sourceType: 'module' }).body;
+  const body = parse(stripTypeScriptTypes(rule), { ecmaVersion: 'latest', sourceType: 'module' }).body.filter(
+    (n) => n.type !== 'EmptyStatement',
+  );
   const item = body[0];
   if (
     body.length !== 1 ||
@@ -104,7 +107,9 @@ export function compileGo(source: string, rule: string) {
     throw Error('Expected named decision with ({ subject: s }, nowUs)');
   const arg = fields(fn.params[0]);
   if (arg.size !== 1 || !identifier(arg.get('subject'), 's')) fail('subject binding');
-  const locals = new Map<string, Term>([['nowUs', { kind: 'int', go: 'nowUs' }]]);
+  const locals = new Map<string, Term>([['nowUs', { kind: 'int', go: 'float64(nowUs)' }]]);
+  // Integer locals may leave the safe range. TS then fails the output check, so Go does too.
+  const computed = new Set<string>();
   function expr(n: Node, arithmetic = false): Term {
     switch (n.type) {
       case 'Literal':
@@ -116,7 +121,7 @@ export function compileGo(source: string, rule: string) {
           Number.isSafeInteger(n.value) &&
           /^(0|[1-9][0-9]*)$/.test(n.raw ?? '')
         )
-          return { kind: 'int', go: 'int64(' + n.value + ')' };
+          return { kind: 'int', go: 'float64(' + n.value + ')' };
         return fail('numeric literal');
       case 'MemberExpression':
         if (!n.computed && !n.optional && identifier(n.object, 's') && n.property.type === 'Identifier')
@@ -148,37 +153,44 @@ export function compileGo(source: string, rule: string) {
         return fail(n.type);
     }
   }
-  function payload(shape: Shape, n: Node, params: boolean) {
+  // Translate one declared payload. Integer values leave as int64 after the same safe-integer
+  // check the TS output validator applies.
+  function payload(shape: Shape, n: Node, params: boolean, checks: Set<string>) {
     const values = fields(n);
     exact(values, Object.keys(shape));
-    const pairs = Object.entries(shape).map(([k, f]) => {
-      const val = expr(values.get(k)!);
-      if ((val.kind !== f.type && !(f.nullable && val.kind === 'null')) || (params && f.type === 'text'))
-        fail('output field ' + k);
-      return quote(k) + ': ' + val.go;
-    });
-    return 'map[string]any{' + pairs.join(', ') + '}';
+    return new Map(
+      Object.entries(shape).map(([k, f]) => {
+        const val = expr(values.get(k)!);
+        if ((val.kind !== f.type && !(f.nullable && val.kind === 'null')) || (params && f.type === 'text'))
+          fail('output field ' + k);
+        if (val.kind !== 'int') return [k, val.go];
+        if (computed.has(val.go)) checks.add(val.go);
+        return [k, 'int64(' + val.go + ')'];
+      }),
+    );
   }
+  const literal = (entries: Iterable<[string, string]>) =>
+    'map[string]any{' + [...entries].map(([k, v]) => quote(k) + ': ' + v).join(', ') + '}';
   function result(n: Node) {
     if (n.type !== 'ReturnStatement' || !n.argument) throw Error('Expected direct return');
     const v = fields(n.argument),
       kind = text(v.get('kind')),
       reason = text(v.get('reason'));
+    const checks = new Set<string>();
     let output: string;
     if (kind === 'propose') {
       exact(v, ['kind', 'intent', 'params', 'reason']);
       const intent = text(v.get('intent'));
       if (!d.intents || !Object.hasOwn(d.intents, intent)) throw Error('Unknown intent');
-      output = 'Intent:' + quote(intent) + ', Params:' + payload(d.intents[intent]!, v.get('params')!, true);
+      const params = payload(d.intents[intent]!, v.get('params')!, true, checks);
+      output = 'Intent:' + quote(intent) + ', Params:' + literal(params);
       const transition = d.transitions?.[intent];
-      if (transition) {
-        const params = fields(v.get('params')!);
-        const patch = Object.entries(transition).map(([k, p]) => quote(k) + ':' + expr(params.get(p)!).go);
-        output += ', Changes:map[string]any{' + patch.join(', ') + '}';
-      }
+      // A change reuses the parameter's translation, so the two cannot diverge.
+      if (transition)
+        output += ', Changes:' + literal(Object.entries(transition).map(([k, p]) => [k, params.get(p)!]));
     } else if (kind === 'answer' && d.answer) {
       exact(v, ['kind', 'value', 'reason']);
-      output = 'Value:' + payload(d.answer, v.get('value')!, false);
+      output = 'Value:' + literal(payload(d.answer, v.get('value')!, false, checks));
     } else {
       exact(v, ['kind', 'code', 'reason']);
       const code = text(v.get('code'));
@@ -190,15 +202,20 @@ export function compileGo(source: string, rule: string) {
         fail('decision or code');
       output = 'Code:' + quote(code);
     }
-    return 'return Decision{Kind:' + quote(kind) + ',Reason:' + quote(reason) + ',' + output + '}';
+    const guard = checks.size
+      ? 'if ' + [...checks].map((c) => '!safe(' + c + ')').join(' || ') + ' { return refuse("invalid_result") }\n'
+      : '';
+    return guard + 'return Decision{Kind:' + quote(kind) + ',Reason:' + quote(reason) + ',' + output + '}';
   }
 
-  const safe = (values: string[]) =>
-    'if ' +
-    values.map((v) => '!safe(' + v + ')').join(' || ') +
-    ' { return Decision{Kind:"deny",Code:"unsafe_integer",Reason:"Outside safe integer range"} }';
-  const statements = [safe(checked)];
-  for (const [i, n] of fn.body.body.entries()) {
+  // The same refusals preview() gives before it calls the rule.
+  const statements = ['if !safeInt(nowUs) { return refuse("not_authorized") }'];
+  if (integers.length)
+    statements.push(
+      'if ' + integers.map((v) => '!safeInt(' + v + ')').join(' || ') + ' { return refuse("invalid_subject_shape") }',
+    );
+  const steps = fn.body.body.filter((n) => n.type !== 'EmptyStatement');
+  for (const [i, n] of steps.entries()) {
     if (n.type === 'VariableDeclaration' && n.kind === 'const' && n.declarations.length === 1) {
       const v = n.declarations[0]!;
       if (v.id.type !== 'Identifier' || !v.init || locals.has(v.id.name) || v.id.name === 's')
@@ -207,17 +224,16 @@ export function compileGo(source: string, rule: string) {
       const go = 'v' + i;
       if (value.kind !== 'int') fail('integer locals only');
       locals.set(v.id.name, { kind: value.kind, go });
-      // Each arithmetic operation takes two checked JS-safe inputs, so its
-      // intermediate fits int64. Reject unsafe results before any further use.
-      statements.push(go + ' := ' + value.go, safe([go]));
+      computed.add(go);
+      statements.push(go + ' := ' + value.go);
     } else if (n.type === 'IfStatement' && !n.alternate) {
       const cond = expr(n.test);
       if (cond.kind !== 'bool') fail('boolean guard');
       statements.push('if ' + cond.go + ' { ' + result(n.consequent) + ' }');
-    } else if (i === fn.body.body.length - 1) statements.push(result(n));
+    } else if (i === steps.length - 1) statements.push(result(n));
     else fail('expected guard, constant or final return');
   }
-  if (fn.body.body.at(-1)?.type !== 'ReturnStatement') fail('missing final return');
+  if (steps.at(-1)?.type !== 'ReturnStatement') fail('missing final return');
   const program = [
     'type Input struct {',
     ...declarations,
@@ -229,9 +245,15 @@ export function compileGo(source: string, rule: string) {
     'Intent string `json:"intent,omitempty"`',
     'Value map[string]any `json:"value,omitempty"`',
     'Params map[string]any `json:"params,omitzero"`',
+    '// Changes is the subject state this proposal predicts. It is not a write: a host',
+    '// reloads the facts and decides again inside its own transaction before changing anything.',
     'Changes map[string]any `json:"changes,omitzero"`',
     '}',
-    'func safe(x int64) bool { return x >= -9007199254740991 && x <= 9007199254740991 }',
+    'func safeInt(x int64) bool { return x >= -9007199254740991 && x <= 9007199254740991 }',
+    'func safe(x float64) bool { return x >= -9007199254740991 && x <= 9007199254740991 }',
+    'func refuse(code string) Decision { return Decision{Kind: "deny", Code: code, Reason: code} }',
+    '// Decide evaluates additions, subtractions and comparisons as IEEE 754 doubles, step by step,',
+    '// exactly as JavaScript evaluates the TS rule, so both give the same decision for every input.',
     'func Decide(s Input, nowUs int64) Decision {',
     ...statements,
     '}',
