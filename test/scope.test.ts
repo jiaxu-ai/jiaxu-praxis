@@ -51,7 +51,7 @@ const grant: Grant = {
   namespace: model.namespace,
   version: model.version,
   decision: 'review',
-  expiresMs: 2000,
+  expiresUs: 2_000_000,
   modelDigest: modelDigest(model),
   ruleVersion: 'v1',
   references: [ref],
@@ -59,14 +59,14 @@ const grant: Grant = {
 const snapshot = { subject: job, links: { specification_id: spec, slot_id: slot } };
 
 function stopBeforeRule(input: unknown, scope: Grant = grant) {
-  return preview(model, 'review', scope, 1000, input, {
+  return preview(model, 'review', scope, 1_000_000, input, {
     version: 'v1',
     decide: () => assert.fail('invalid scope or evidence reached the rule'),
   });
 }
 
 test('shared evidence has no entity and the authorized slot retains its actual plant', () => {
-  const result = preview(model, 'review', grant, 1000, snapshot, {
+  const result = preview(model, 'review', grant, 1_000_000, snapshot, {
     version: 'v1',
     decide: () => ({ kind: 'answer', code: 'complete', reason: 'Review complete.' }),
   });
@@ -82,7 +82,7 @@ test('an unassigned drawing differs from a missing or mismatched linked record',
   const subject = { ...job, specification_id: null };
   const links = { ...snapshot.links, specification_id: null };
   const empty: Facts<typeof model, 'review'> = { subject, links };
-  const unassigned = preview(model, 'review', grant, 1000, empty, {
+  const unassigned = preview(model, 'review', grant, 1_000_000, empty, {
     version: 'v1',
     decide: (facts) => {
       assert.equal(facts.links.specification_id, null);
@@ -133,7 +133,7 @@ test('a projected site identifier remains positive even if the reference is not 
       projected,
       'review',
       scoped,
-      1000,
+      1_000_000,
       { subject, links: {} },
       {
         version: 'v1',

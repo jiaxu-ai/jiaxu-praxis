@@ -33,7 +33,7 @@ export type Grant = Identity &
     modelDigest: string;
     ruleVersion: string;
     decision: string;
-    expiresMs: number;
+    expiresUs: number;
     references?: readonly Partner[];
   }>;
 export type Binding<M extends Model, K extends Key<M>> = Readonly<{ version: string; decide: Rule<M, K> }>;
@@ -43,7 +43,7 @@ export type Trace = Readonly<{
   decision: string;
   modelDigest: string;
   ruleVersion: string;
-  evaluatedAtMs: number;
+  evaluatedAtUs: number;
   inputDigest: string;
 }>;
 export type Preview<D> = Decision<D> &
@@ -80,20 +80,80 @@ function validDate(v: string): boolean {
 function validText(v: unknown): v is string {
   return typeof v === 'string' && !/[\uD800-\uDFFF]/u.test(v) && !v.includes('\0');
 }
-// Reject sub-millisecond input before PostgreSQL has a chance to round it.
+const INSTANT =
+  /^(\d{4})-(\d\d)-(\d\d)T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.(\d{1,6}))?(Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/;
+function leapYear(year: number): boolean {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) return leapYear(year) ? 29 : 28;
+  return [4, 6, 9, 11].includes(month) ? 30 : 31;
+}
+function daysFromCivil(year: number, month: number, day: number): number {
+  const y = year - (month <= 2 ? 1 : 0);
+  const era = Math.floor(y / 400);
+  const yoe = y - era * 400;
+  const doy = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+  return era * 146097 + doe - 719468;
+}
+function civilFromDays(days: number): readonly [number, number, number] {
+  const z = days + 719468;
+  const era = Math.floor(z / 146097);
+  const doe = z - era * 146097;
+  const yoe = Math.floor(
+    (doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365,
+  );
+  const y = yoe + era * 400;
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const day = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const month = mp + (mp < 10 ? 3 : -9);
+  return [y + (month <= 2 ? 1 : 0), month, day];
+}
+const pad = (value: number, width: number) => String(value).padStart(width, '0');
+// Reject sub-microsecond input before PostgreSQL has a chance to round it.
 // Offsets are explicit, with UTC normalization for comparisons and hashes.
-function instant(v: string) {
-  if (
-    !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/.test(
-      v,
-    ) ||
-    !validDate(v.slice(0, 10))
-  )
+function parseInstant(v: string): { readonly text: string; readonly us: bigint } | undefined {
+  const match = INSTANT.exec(v);
+  if (!match) return;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month))
     return;
-  const ms = Date.parse(v);
-  if (!Number.isFinite(ms)) return;
-  const utc = new Date(ms).toISOString();
-  if (validDate(utc.slice(0, 10))) return utc;
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fraction = (match[7] ?? '').padEnd(6, '0');
+  const fractionUs = Number(fraction);
+  const offset = match[8]!;
+  let offsetSeconds = 0;
+  if (offset !== 'Z') {
+    const sign = offset[0] === '+' ? 1 : -1;
+    offsetSeconds = sign * (Number(offset.slice(1, 3)) * 3600 + Number(offset.slice(4, 6)) * 60);
+  }
+  const localSeconds = daysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second;
+  const utcSeconds = localSeconds - offsetSeconds;
+  const utcDays = Math.floor(utcSeconds / 86400);
+  const secondsOfDay = utcSeconds - utcDays * 86400;
+  const [utcYear, utcMonth, utcDay] = civilFromDays(utcDays);
+  if (utcYear < 1 || utcYear > 9999) return;
+  const outHour = Math.floor(secondsOfDay / 3600);
+  const outMinute = Math.floor((secondsOfDay % 3600) / 60);
+  const outSecond = secondsOfDay % 60;
+  const text = `${pad(utcYear, 4)}-${pad(utcMonth, 2)}-${pad(utcDay, 2)}T${pad(outHour, 2)}:${pad(outMinute, 2)}:${pad(outSecond, 2)}.${fraction}Z`;
+  return { text, us: BigInt(utcSeconds) * 1000000n + BigInt(fractionUs) };
+}
+function instant(v: string) {
+  return parseInstant(v)?.text;
+}
+export function instantToUs(v: string): number | undefined {
+  const parsed = parseInstant(v);
+  if (!parsed) return;
+  if (parsed.us < BigInt(Number.MIN_SAFE_INTEGER) || parsed.us > BigInt(Number.MAX_SAFE_INTEGER))
+    return;
+  return Number(parsed.us);
 }
 function scalar(f: Field, v: unknown): unknown {
   if (v === null && f.nullable) return null;
@@ -175,7 +235,7 @@ function witness(type: string, record: Snapshot, via: string | null): Evidence {
     revision,
   });
 }
-function permitted(model: Model, key: string, grant: Grant, nowMs: number): boolean {
+function permitted(model: Model, key: string, grant: Grant, nowUs: number): boolean {
   if (
     !object(grant) ||
     grant.decision !== key ||
@@ -190,10 +250,9 @@ function permitted(model: Model, key: string, grant: Grant, nowMs: number): bool
     !grant.actor.trim() ||
     !validText(grant.ruleVersion) ||
     !grant.ruleVersion.trim() ||
-    !Number.isSafeInteger(nowMs) ||
-    !Number.isFinite(new Date(nowMs).getTime()) ||
-    !positive(grant.expiresMs) ||
-    nowMs >= grant.expiresMs
+    !Number.isSafeInteger(nowUs) ||
+    !positive(grant.expiresUs) ||
+    nowUs >= grant.expiresUs
   )
     return false;
   return modelDigest(model) === grant.modelDigest && Object.hasOwn(model.decisions, key);
@@ -201,8 +260,8 @@ function permitted(model: Model, key: string, grant: Grant, nowMs: number): bool
 
 // Returns declared fields of participating types, narrowed by select. It does
 // not discover a viewer's permissions or perform field-level authorization.
-export function describe<M extends Model, K extends Key<M>>(model: M, key: K, grant: Grant, nowMs: number) {
-  if (!permitted(model, key, grant, nowMs)) return undefined;
+export function describe<M extends Model, K extends Key<M>>(model: M, key: K, grant: Grant, nowUs: number) {
+  if (!permitted(model, key, grant, nowUs)) return undefined;
   const d = model.decisions[key]!;
   const types = new Set([d.on]);
   for (const via of d.via ?? []) {
@@ -317,11 +376,11 @@ export function preview<M extends Model, K extends Key<M>>(
   model: M,
   key: K,
   grant: Grant,
-  nowMs: number,
+  nowUs: number,
   input: unknown,
   binding: Binding<M, K>,
 ): Preview<M['decisions'][K]> {
-  if (!permitted(model, key, grant, nowMs) || binding.version !== grant.ruleVersion)
+  if (!permitted(model, key, grant, nowUs) || binding.version !== grant.ruleVersion)
     return failure('deny', 'not_authorized');
   const d = model.decisions[key]!;
   if (!object(input) || !exact(input, ['subject', 'links']) || !object(input.links))
@@ -342,10 +401,10 @@ export function preview<M extends Model, K extends Key<M>>(
     decision: key,
     modelDigest: grant.modelDigest,
     ruleVersion: binding.version,
-    evaluatedAtMs: nowMs,
+    evaluatedAtUs: nowUs,
     inputDigest: digestOf(facts),
   });
-  const result = resultOf(structuredClone(d), binding.decide(facts as Facts<M, K>, nowMs));
+  const result = resultOf(structuredClone(d), binding.decide(facts as Facts<M, K>, nowUs));
   if (!result) return failure('deny', 'invalid_result');
   // The closed output validator narrowed the dynamic payload to this declaration.
   return Object.freeze({

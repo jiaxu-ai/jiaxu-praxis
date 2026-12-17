@@ -77,7 +77,7 @@ export type Decision<D> = Definition extends D
   : DeclaredDecision<D>;
 export type Rule<M extends Model, K extends Key<M>> = (
   facts: Facts<M, K>,
-  nowMs: number,
+  nowUs: number,
 ) => Decision<M['decisions'][K]>;
 
 // Scope columns retain their identity constraints even if the projection

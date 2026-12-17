@@ -1,4 +1,4 @@
-import { preview, type Grant } from '@jiaxu/modeling';
+import { instantToUs, preview, type Grant } from '@jiaxu/modeling';
 import { digest, model, type Rows, type Rules } from '../build/maintenance/contract.ts';
 
 // Fictional cycle counts for a read-only example. No equipment instructions or service scheduling.
@@ -29,7 +29,7 @@ export const reviewDue: Rules['review_due'] = ({ subject, links }) => {
   };
 };
 
-const at = Date.parse('2026-01-15T09:00:00Z');
+const at = instantToUs('2026-01-15T09:00:00Z')!;
 const scope = { tenant_id: 1, entity_id: 2 };
 export const machine: Rows['machine'] = {
   ...scope,
@@ -50,7 +50,7 @@ const grant: Grant = {
   namespace: model.namespace,
   version: model.version,
   decision: 'review_due',
-  expiresMs: at + 60000,
+  expiresUs: at + 60_000_000,
 };
 
 export function demo(subject = machine, policy = plan) {

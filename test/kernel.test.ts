@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { describe, preview, modelDigest, type Grant } from '@jiaxu/modeling';
+import { describe, instantToUs, preview, modelDigest, type Grant } from '@jiaxu/modeling';
 import { compile } from '@jiaxu/modeling/compiler';
 import { demo, specification, grant, reading, inspect, at } from '../examples/first-article.ts';
 import { model, digest, type Rules } from '../build/first-article/contract.ts';
@@ -100,11 +100,38 @@ test('deny wrong tenant, actor, model, object, expired grant or stale snapshot',
     { version: 2 },
     { namespace: 'elsewhere' },
     { decision: 'lookup' },
-    { expiresMs: at },
+    { expiresUs: at },
   ]) {
     assert.equal(run(input, { ...grant, ...patch }).kind, 'deny');
   }
   assert.equal(run(input, { ...grant, revision: 'r3' }).kind, 'need');
+});
+
+test('grant expiry rejects the first expired microsecond and accepts the last valid one', () => {
+  const expiresUs = grant.expiresUs;
+  for (const invalid of [
+    0,
+    -1,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+    '2000' as unknown as number,
+  ]) {
+    assert.equal(run(input, { ...grant, expiresUs: invalid }).kind, 'deny');
+  }
+  const before = preview(model, 'inspect', grant, expiresUs - 1, input, bound);
+  assert.equal(before.kind, 'propose');
+  assert.equal(before.trace?.evaluatedAtUs, expiresUs - 1);
+  const lastValid = describe(model, 'inspect', grant, expiresUs - 1);
+  assert.equal(lastValid?.decision, 'inspect');
+  for (const nowUs of [expiresUs, expiresUs + 1, expiresUs - 0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+    const expired = preview(model, 'inspect', grant, nowUs, input, bound);
+    assert.equal(expired.kind, 'deny');
+    assert.equal(expired.code, 'not_authorized');
+    assert.equal(expired.trace, null);
+    assert.equal(describe(model, 'inspect', grant, nowUs), undefined);
+  }
 });
 test('read-only decisions cannot propose and no result can supply executable fields', () => {
   const read = { ...grant, decision: 'lookup' };
@@ -165,7 +192,7 @@ test('discovery exposes one granted capability without record values or handlers
   assert.deepEqual(Object.keys(query?.objects ?? {}), ['reading']);
   assert.ok(query && !('intents' in query));
   assert.equal(describe(model, 'lookup', grant, at), undefined);
-  assert.equal(describe(model, 'inspect', grant, grant.expiresMs), undefined);
+  assert.equal(describe(model, 'inspect', grant, grant.expiresUs), undefined);
   const description = describe(model, 'inspect', grant, at);
   assert.deepEqual(Object.keys(description?.intents ?? {}), ['request_remeasurement']);
   assert.deepEqual(Object.keys(query.objects.reading ?? {}).sort(), ['drawing_ref', 'feature']);
@@ -173,7 +200,8 @@ test('discovery exposes one granted capability without record values or handlers
 });
 
 test('future readings require verification in the example factory calendar', () => {
-  const firstMinute = Date.parse('2026-12-14T16:00:00Z');
+  const firstMinute = instantToUs('2026-12-14T16:00:00Z');
+  assert.ok(firstMinute !== undefined);
   assert.equal(preview(model, 'inspect', grant, firstMinute - 1, input, bound).kind, 'need');
   assert.equal(preview(model, 'inspect', grant, firstMinute, input, bound).kind, 'propose');
   assert.equal(demo({ ...reading, measured_on: '2027-01-01', measured_um: 20000 }).kind, 'need');
