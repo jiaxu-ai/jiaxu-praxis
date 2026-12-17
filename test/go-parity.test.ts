@@ -72,7 +72,10 @@ async function compare(model: Model, rule: string, cases: Case[]) {
       );
       const { trace, mode, evidence, ...outcome } = ts as Record<string, unknown>;
       const context = JSON.stringify(c);
-      assert.deepEqual(results[i], outcome, context);
+      assert.deepEqual(results[i], {
+        Next: { ...c.subject, ...(ts.changes ?? {}) },
+        Decision: outcome,
+      }, context);
       if (c.expect) assert.deepEqual(outcome, c.expect, context);
     });
   } finally {

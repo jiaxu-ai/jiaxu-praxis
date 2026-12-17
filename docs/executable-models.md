@@ -69,3 +69,9 @@ Comparing TS with Go shows only that the compiler preserved the rule. Both sides
 ## A branch is not a snapshot
 
 A preview of a branch that applied earlier `changes` still cites the baseline revision in its evidence. Only `trace.inputDigest` differs. Before treating a result as a statement about current facts, compare that digest with the stored snapshot, or give each hypothetical branch its own revision in the grant. Simulated changes stay out of transactions: a host reloads the facts and decides again under its own locks.
+
+## Compare paths with Go
+
+`policy.Step(s, nowUs)` evaluates one authorized value copy and returns the next input and the decision. Only a proposal with declared assignments changes the returned copy. Keep the original input for another branch. Supply the evaluation time on each step. Callers cannot hand Step an arbitrary patch.
+
+The host owns shared resources, baseline refresh, scope and transaction checks. Never persist a simulated copy as a real operation. Regenerate artifacts when adopting Step because the program digest changes. Retain the old version for replay.
