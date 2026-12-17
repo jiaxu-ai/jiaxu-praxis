@@ -3,7 +3,7 @@
 // they include the predicted state changes, which agreement alone can never check.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -23,33 +23,8 @@ const go = (() => {
 const skip = !go && !process.env.CI ? 'Go is not installed' : false;
 
 const max = Number.MAX_SAFE_INTEGER;
-const runner = `package main
-
-import (
-	"encoding/json"
-	"os"
-	"parity/policy"
-)
-
-func main() {
-	var batch []struct {
-		NowUs   int64
-		Subject policy.Input
-	}
-	in := json.NewDecoder(os.Stdin)
-	in.DisallowUnknownFields()
-	if err := in.Decode(&batch); err != nil {
-		panic(err)
-	}
-	out := make([]policy.Decision, len(batch))
-	for i, c := range batch {
-		out[i] = policy.Decide(c.Subject, c.NowUs)
-	}
-	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
-		panic(err)
-	}
-}
-`;
+// The runner lives in its own Go file. It is copied next to each generated policy.
+const runner = readFileSync(new URL('./go-runner/main.go', import.meta.url), 'utf8');
 
 type Case = { nowUs: number; subject: Record<string, number | boolean>; expect?: unknown };
 
