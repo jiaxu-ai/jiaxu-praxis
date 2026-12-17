@@ -1,0 +1,161 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import test from 'node:test';
+import { modelDigest } from '@jiaxu/modeling';
+import { compileGo } from '@jiaxu/modeling/go';
+
+// A fictional machine counter and the host's timestamp, in UTC microseconds.
+const machine = {
+  cycles: { type: 'int' },
+  previous_cycles: { type: 'int' },
+  observed_us: { type: 'int' },
+  confirmed: { type: 'bool' },
+} as const;
+const review = {
+  on: 'machine',
+  answer: { elapsed: { type: 'int' }, due: { type: 'bool' } },
+  intents: { request_review: { elapsed: { type: 'int' } }, verify_count: {} },
+} as const;
+const model = { namespace: 'cycle_demo', version: 1, objects: { machine }, decisions: { review } };
+const declare = (data: unknown) => 'export default ' + JSON.stringify(data) + ' as const;';
+const source = declare(model);
+const rule = (body: string) => 'export const review = ({ subject: s }, nowUs: number) => {' + body + '};';
+const answer = 'return { kind: "answer", value: { elapsed: s.cycles, due: false }, reason: "Counted." };';
+const policy = rule(`
+  if (!s.confirmed || s.observed_us > nowUs)
+    return { kind: "need", code: "check_count", reason: "Verify observation." };
+  if (s.cycles < s.previous_cycles)
+    return { kind: "deny", code: "counter_reset", reason: "Check counter reset." };
+  const elapsed = s.cycles - s.previous_cycles;
+  if (elapsed >= 50)
+    return { kind: "propose", intent: "request_review", params: { elapsed: elapsed }, reason: "Review due." };
+  return { kind: "answer", value: { elapsed: elapsed, due: false }, reason: "Below the review interval." };
+`);
+
+test('Go compilation binds the model, reviewed rule, generated program and clock unit', () => {
+  const artifact = compileGo(source, policy);
+  const { go, manifest } = artifact;
+  const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+  assert.deepEqual(compileGo(source, policy), artifact);
+  assert.equal(manifest.decision, 'review');
+  assert.equal(manifest.target, 'go');
+  assert.equal(manifest.timeUnit, 'us');
+  assert.equal(manifest.modelDigest, modelDigest(model));
+  assert.equal(manifest.ruleDigest, sha(policy));
+  assert.equal(manifest.programDigest, sha(go.slice(go.indexOf('type Input struct'))));
+  const { digest, ...metadata } = manifest;
+  assert.equal(digest, sha(JSON.stringify(metadata)));
+  assert.ok(go.includes('const ArtifactDigest = "' + digest + '"'));
+  const changed = compileGo(source, policy.replace('>= 50', '>= 51'));
+  assert.notEqual(changed.manifest.programDigest, manifest.programDigest);
+  assert.notEqual(changed.manifest.digest, digest);
+  assert.equal(changed.manifest.modelDigest, manifest.modelDigest);
+});
+
+test('the generated decision checks integer inputs and arithmetic before using them', () => {
+  const { go } = compileGo(source, policy);
+  assert.match(go, /PreviousCycles int64 `json:"previous_cycles"`/);
+  assert.match(go, /Confirmed bool `json:"confirmed"`/);
+  assert.match(go, /x >= -9007199254740991 && x <= 9007199254740991/);
+  for (const input of ['nowUs', 's.Cycles', 's.PreviousCycles', 's.ObservedUs']) {
+    const guard = go.indexOf('!safe(' + input + ')');
+    assert.ok(guard >= 0 && guard < go.indexOf('s.ObservedUs > nowUs'));
+  }
+  assert.doesNotMatch(go, /safe\(s\.Confirmed\)/);
+  assert.match(go, /(v\d+) := \(s\.Cycles - s\.PreviousCycles\)\s+if !safe\(\1\)/);
+  for (const kind of ['need', 'deny', 'propose', 'answer']) assert.ok(go.includes('Kind:"' + kind + '"'));
+  assert.match(go, /Intent:"request_review"/);
+  assert.match(go, /Code:"unsafe_integer"/);
+});
+
+test('a parameterless proposal survives JSON encoding and embedded BOM stays escaped in Go', () => {
+  const proposal = rule(
+    'return {kind:"propose", intent:"verify_count", params:{}, reason:"Cycle\\uFEFFreview"};',
+  );
+  const { go } = compileGo(source, proposal);
+  assert.match(go, /`json:"params,omitzero"`/);
+  assert.match(go, /Params:\s*map\[string\]any\{\}/);
+  assert.doesNotMatch(go, /\uFEFF/);
+  assert.match(go, /Cycle\\ufeffreview/i);
+});
+
+test('Go accepts only a single flat task with unambiguous typed fields', () => {
+  for (const extra of [
+    { tag: { type: 'text' } },
+    { count: { type: 'int', nullable: true } },
+    { parent_id: { ref: 'machine' } },
+    { previous__cycles: { type: 'int' } },
+  ]) {
+    const objects = { machine: { ...machine, ...extra } };
+    assert.throws(() => compileGo(declare({ ...model, objects }), policy), /input/);
+  }
+  for (const change of [
+    { shared: ['machine'] },
+    { objects: { machine, spindle: {} } },
+    { decisions: { review, another: review } },
+    { decisions: { review: { ...review, select: { machine: ['cycles'] } } } },
+  ]) {
+    assert.throws(() => compileGo(declare({ ...model, ...change }), policy), /flat/);
+  }
+});
+
+test('Go rejects missing, extra, mistyped and undeclared result fields', () => {
+  for (const output of [
+    '{kind:"answer", code:"ok", reason:"Read."}',
+    '{kind:"answer", value:{elapsed:1}, reason:"Read."}',
+    '{kind:"answer", value:{elapsed:1,due:true,other:1}, reason:"Read."}',
+    '{kind:"answer", value:{elapsed:true,due:1}, reason:"Read."}',
+    '{kind:"answer", value:{elapsed:null,due:true}, reason:"Read."}',
+    '{kind:"answer", value:{elapsed:1,due:false,due:true}, reason:"Read."}',
+    '{kind:"propose", intent:"unlisted", params:{}, reason:"Review."}',
+    '{kind:"propose", intent:"request_review", params:{}, reason:"Review."}',
+    '{kind:"need", code:"count", reason:" "}',
+    '{kind:"deny", code:"prototype", reason:"Unknown."}',
+    '{kind:"commit", code:"ok", reason:"Done."}',
+  ]) {
+    assert.throws(() => compileGo(source, rule('return ' + output + ';')), output);
+  }
+  assert.throws(() => compileGo(source, rule('if (s.confirmed) ' + answer)), /final return/);
+});
+
+test('unbounded arithmetic, coercion, free reads and calls cannot reach Go', () => {
+  for (const statement of [
+    'const total = (s.cycles - s.previous_cycles) + 1;',
+    'const total = s.cycles * 2;',
+    'if (s.cycles - s.previous_cycles > 0) ' + answer,
+    'if (s.confirmed === 1) ' + answer,
+    'if (s.cycles) ' + answer,
+    'const count = s.unknown;',
+    'const count = s["cycles"];',
+    'const count = other;',
+    'const clock = Date.now();',
+    'const clock = new Date();',
+    'const clock = performance.now();',
+  ]) {
+    assert.throws(() => compileGo(source, rule(statement + answer)), statement);
+  }
+});
+
+test('numeric literals are checked before rounding can turn an invalid token into an integer', () => {
+  const withNumber = (token: string) => rule('const limit = ' + token + ';' + answer);
+  assert.match(compileGo(source, withNumber('9007199254740991')).go, /int64\(9007199254740991\)/);
+  for (const token of ['1.00000000000000001', '1e0', '1e-400', '9007199254740992', '9007199254740993']) {
+    assert.throws(() => compileGo(source, withNumber(token)), /numeric literal/);
+    assert.throws(() => compileGo(source.replace('"version":1', '"version":' + token), policy), token);
+  }
+});
+
+test('neither a declaration nor a rule can execute attached code during compilation', () => {
+  const marker = 'praxisCycleFixtureRan';
+  const effect = 'globalThis.' + marker + ' = true';
+  assert.equal(Object.hasOwn(globalThis, marker), false);
+  for (const [declaration, implementation] of [
+    [source + effect, policy],
+    [source.replace('"version":1', '"version":(' + effect + ')'), policy],
+    [source, policy + effect],
+    [source, rule(effect + ';' + answer)],
+  ] as const) {
+    assert.throws(() => compileGo(declaration, implementation));
+    assert.equal(Object.hasOwn(globalThis, marker), false);
+  }
+});

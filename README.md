@@ -1,8 +1,8 @@
 # Jiaxu Praxis
 
-[简体中文](README.zh-CN.md) · [Architecture and scope](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
+[简体中文](README.zh-CN.md) · [Architecture and scope](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Executable models and Go](docs/executable-models.md)
 
-Praxis is a TypeScript toolkit for **describing business objects and previewing decisions from evidence**. A person or an agent can ask which facts a decision needs, try a scenario, and inspect the result. The host application controls what can change in the real world.
+Praxis helps people and AI build and verify executable models of business operations. Define objects and rules in TypeScript, preview a proposed change on a copy of the facts, and generate native Go for supported decisions. The host controls real-world actions and records what happened.
 
 For example, a synthetic inspection reports a reading of 20,011 µm against an upper limit of 20,010 µm. The example rule proposes a second measurement. No work order is created and no part is released or rejected.
 

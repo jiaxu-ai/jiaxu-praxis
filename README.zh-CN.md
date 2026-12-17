@@ -1,8 +1,8 @@
 # Jiaxu Praxis
 
-[English](README.md) · [首版设计方案](docs/architecture.zh-CN.md) · [贡献约定](CONTRIBUTING.md)
+[English](README.md) · [首版设计方案](docs/architecture.zh-CN.md) · [贡献约定](CONTRIBUTING.md) · [可执行模型与 Go 代码生成](docs/executable-models.zh-CN.md)
 
-Praxis 是一套面向人和 AI 的 TypeScript 业务建模与判断工具。用一份声明描述业务对象和引用关系，再用可复验的函数判断一组给定事实。人可以核对依据、纠正输入、决定是否采纳。实际操作由接入方授权和执行。
+Praxis 为人和 AI 提供构建、推演和验证企业运行模型的通用工具。用 TypeScript 定义对象和规则，在事实快照上预览状态变化，将适用的判断编译成原生 Go。接入方负责授权执行并记录实际结果。
 
 假设首件某项尺寸的上限是 20.010 mm，实测 20.011 mm。示例只会提出复测建议，不会创建工单、放行或判废。这是虚构的测试条件。
 

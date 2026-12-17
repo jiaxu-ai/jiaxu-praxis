@@ -2,6 +2,8 @@
 
 [简体中文](architecture.zh-CN.md) · [Run the examples](../README.md)
 
+A reviewed rule can also produce a branch-local change. See [executable models and the Go target](executable-models.md) for the supported subset, host responsibilities and compatibility changes.
+
 **Can a person and an agent inspect the same evidence, reproduce a decision and see what still needs review, while the application retains control over every real-world operation?**
 
 A measurement illustrates the problem. A reading of 20,011 µm has little meaning without a drawing revision, a feature identifier, the applicable limits and the gauge's validity at measurement time. Even when the reading exceeds the fictional limits, requesting a second measurement, taking it and signing a conclusion are three different events.
