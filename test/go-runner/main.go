@@ -17,9 +17,13 @@ func main() {
 	if err := in.Decode(&batch); err != nil {
 		panic(err)
 	}
-	out := make([]policy.Decision, len(batch))
+	type projected struct {
+		Next     policy.Input
+		Decision policy.Decision
+	}
+	out := make([]projected, len(batch))
 	for i, c := range batch {
-		out[i] = policy.Decide(c.Subject, c.NowUs)
+		out[i].Next, out[i].Decision = policy.Step(c.Subject, c.NowUs)
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
 		panic(err)

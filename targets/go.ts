@@ -234,6 +234,15 @@ export function compileGo(source: string, rule: string) {
     else fail('expected guard, constant or final return');
   }
   if (steps.at(-1)?.type !== 'ReturnStatement') fail('missing final return');
+  // Compile the model's assignments once. Each call starts with a value copy
+  // and can only apply changes returned by its own invocation of Decide.
+  const stepsForIntent = Object.entries(d.transitions ?? {}).flatMap(([intent, patch]) => [
+    'case ' + quote(intent) + ':',
+    ...Object.keys(patch).map((field) => {
+      const type = types.get(field)!.kind === 'int' ? 'int64' : 'bool';
+      return 's.' + name(field) + ' = decision.Changes[' + quote(field) + '].(' + type + ')';
+    }),
+  ]);
   const program = [
     'type Input struct {',
     ...declarations,
@@ -256,6 +265,14 @@ export function compileGo(source: string, rule: string) {
     '// exactly as JavaScript evaluates the TS rule, so both give the same decision for every input.',
     'func Decide(s Input, nowUs int64) Decision {',
     ...statements,
+    '}',
+    '// Step previews one isolated transition. Retain the baseline to compare alternative paths.',
+    'func Step(s Input, nowUs int64) (Input, Decision) {',
+    'decision := Decide(s, nowUs)',
+    ...(stepsForIntent.length
+      ? ['if decision.Kind == "propose" {', 'switch decision.Intent {', ...stepsForIntent, '}', '}']
+      : []),
+    'return s, decision',
     '}',
     '',
   ].join('\n');
