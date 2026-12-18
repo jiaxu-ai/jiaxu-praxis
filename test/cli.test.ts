@@ -40,6 +40,47 @@ test('first-article JSON adapter only accepts a snapshot', () => {
   assert.equal(run('preview', JSON.stringify({ ...sample, grant: { actor: 'other' } })).kind, 'need');
 });
 
+const sample = execFileSync(process.execPath, ['examples/first-article.ts', 'sample'], { encoding: 'utf8' });
+const measurement = (token: string) => sample.replace(/"measured_um":-?\d+/, '"measured_um":' + token);
+const simulate = (input: string | Buffer) =>
+  spawnSync(process.execPath, ['examples/first-article.ts', 'preview'], { encoding: 'utf8', input });
+
+test('the JSON adapter refuses duplicate names, lossy numbers and non-JSON syntax', () => {
+  for (const input of [
+    sample.replace('"subject":', '"subject":{},"subject":'),
+    sample.replace('"measured_um":', '"measured_um":20010,"measured_um":'),
+    sample.replace('"upper_um":', '"upp\\u0065r_um":20020,"upper_um":'),
+    measurement('20010.000000000000001'), // would round down to the upper tolerance limit
+    measurement('1e-400'),
+    measurement('9007199254740992'),
+    measurement('-9007199254740993'),
+    measurement('+1'),
+    measurement('0x10'),
+    measurement('1 + 1'),
+    measurement('null /* note */'),
+    sample + '{}',
+    Buffer.from(sample.replace('D03', '\xff'), 'latin1'),
+  ]) {
+    const result = simulate(input);
+    assert.equal(result.status, 1, String(input));
+    assert.equal(result.stdout, '');
+    assert.deepEqual(JSON.parse(result.stderr), { error: 'invalid simulation input' });
+  }
+});
+
+test('negative integers, nulls and punctuation inside JSON strings retain their meaning', () => {
+  const feature = 'D:03, "upper_um": 1e-400';
+  const source = measurement('-9007199254740991')
+    .replace('"measured_um"', '"m\\u0065asured_um"')
+    .replaceAll('"D03"', JSON.stringify(feature));
+  const negative = simulate(source);
+  assert.equal(negative.status, 0, negative.stderr);
+  assert.deepEqual(JSON.parse(negative.stdout).params, { measured_um: Number.MIN_SAFE_INTEGER, feature });
+  const missing = simulate(measurement('null'));
+  assert.equal(missing.status, 0, missing.stderr);
+  assert.equal(JSON.parse(missing.stdout).code, 'missing_measurement');
+});
+
 test('host can reproduce three archived hypotheses without changing the source record', () => {
   const records: { name: string; kind: string; inputDigest: string }[] = JSON.parse(
     execFileSync(process.execPath, ['examples/replay.ts'], { encoding: 'utf8' }),

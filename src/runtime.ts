@@ -51,6 +51,7 @@ export type Preview<D> = Decision<D> &
     mode: 'simulation';
     evidence: readonly Evidence[];
     trace: Trace | null;
+    changes?: Readonly<Record<string, number | boolean>>;
   }>;
 type Snapshot = RecordKey & Record<string, unknown>;
 type Fields = Model['objects'][string];
@@ -120,8 +121,7 @@ function parseInstant(v: string): { readonly text: string; readonly us: bigint }
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
-  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month))
-    return;
+  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) return;
   const hour = Number(match[4]);
   const minute = Number(match[5]);
   const second = Number(match[6]);
@@ -151,8 +151,7 @@ function instant(v: string) {
 export function instantToUs(v: string): number | undefined {
   const parsed = parseInstant(v);
   if (!parsed) return;
-  if (parsed.us < BigInt(Number.MIN_SAFE_INTEGER) || parsed.us > BigInt(Number.MAX_SAFE_INTEGER))
-    return;
+  if (parsed.us < BigInt(Number.MIN_SAFE_INTEGER) || parsed.us > BigInt(Number.MAX_SAFE_INTEGER)) return;
   return Number(parsed.us);
 }
 function scalar(f: Field, v: unknown): unknown {
@@ -184,8 +183,8 @@ function values(fields: Fields, source: Record<string, unknown>) {
 }
 function projection(model: Model, d: Definition, type: string): Fields {
   const fields = model.objects[type]!;
-  const selected = d.select?.[type];
-  return selected ? Object.fromEntries(selected.map((k) => [k, fields[k]!])) : fields;
+  if (!d.select) return fields;
+  return Object.fromEntries(d.select[type]!.map((k) => [k, fields[k]!]));
 }
 function shared(model: Model, type: string) {
   return model.shared?.includes(type) === true;
@@ -268,16 +267,32 @@ export function describe<M extends Model, K extends Key<M>>(model: M, key: K, gr
     const f = model.objects[d.on]![via]!;
     if ('ref' in f) types.add(f.ref);
   }
+  const identities: Record<string, ReturnType<typeof identity>> = {};
+  const objects: Record<string, Fields> = {};
+  const positiveIntegers: Record<string, string[]> = {};
+  for (const t of types) {
+    const ids = identity(model, t);
+    const fields = projection(model, d, t);
+    const scopes = entityFields(model.objects[t]!);
+    identities[t] = ids;
+    objects[t] = fields;
+    positiveIntegers[t] = [
+      ...ids.filter((k) => k !== 'revision'),
+      ...Object.keys(fields).filter((k) => scopes.has(k) || 'ref' in fields[k]!),
+    ];
+  }
   return structuredClone({
     namespace: model.namespace,
     version: model.version,
     decision: key,
     on: d.on,
     via: d.via ?? [],
-    identity: Object.fromEntries([...types].map((t) => [t, identity(model, t)])),
-    objects: Object.fromEntries([...types].map((t) => [t, projection(model, d, t)])),
+    identity: identities,
+    objects,
+    positiveIntegers,
     ...(d.answer ? { answer: d.answer } : {}),
     ...(d.intents ? { intents: d.intents } : {}),
+    ...(d.transitions ? { transitions: d.transitions } : {}),
   });
 }
 
@@ -378,7 +393,7 @@ export function preview<M extends Model, K extends Key<M>>(
   grant: Grant,
   nowUs: number,
   input: unknown,
-  binding: Binding<M, K>,
+  binding: Binding<M, NoInfer<K>>,
 ): Preview<M['decisions'][K]> {
   if (!permitted(model, key, grant, nowUs) || binding.version !== grant.ruleVersion)
     return failure('deny', 'not_authorized');
@@ -404,11 +419,27 @@ export function preview<M extends Model, K extends Key<M>>(
     evaluatedAtUs: nowUs,
     inputDigest: digestOf(facts),
   });
-  const result = resultOf(structuredClone(d), binding.decide(facts as Facts<M, K>, nowUs));
+  const definition = structuredClone(d);
+  const result = resultOf(definition, binding.decide(facts as Facts<M, K>, nowUs));
   if (!result) return failure('deny', 'invalid_result');
+  // Derived only from the validated proposal, never from caller-supplied patches.
+  let changes: Readonly<Record<string, number | boolean>> | undefined;
+  if (result.kind === 'propose') {
+    const transition = definition.transitions?.[result.intent];
+    if (transition) {
+      const patch: Record<string, number | boolean> = {};
+      for (const [field, param] of Object.entries(transition)) {
+        const value = result.params[param];
+        if (typeof value !== 'number' && typeof value !== 'boolean') return failure('deny', 'invalid_result');
+        patch[field] = value;
+      }
+      changes = Object.freeze(patch);
+    }
+  }
   // The closed output validator narrowed the dynamic payload to this declaration.
   return Object.freeze({
     ...result,
+    ...(changes ? { changes } : {}),
     mode: 'simulation' as const,
     evidence: linked.evidence,
     trace,

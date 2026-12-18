@@ -16,6 +16,7 @@ function literal(node: AnyNode): unknown {
         arg.type === 'Literal' &&
         typeof arg.value === 'number' &&
         arg.value > 0 &&
+        /^[1-9][0-9]*$/.test(arg.raw ?? '') &&
         Number.isSafeInteger(arg.value)
       )
         return -arg.value;
@@ -26,7 +27,7 @@ function literal(node: AnyNode): unknown {
       if (
         typeof v === 'string' ||
         typeof v === 'boolean' ||
-        (typeof v === 'number' && Number.isSafeInteger(v))
+        (typeof v === 'number' && Number.isSafeInteger(v) && /^(0|[1-9][0-9]*)$/.test(node.raw ?? ''))
       )
         return v;
       break;
@@ -66,8 +67,7 @@ export function readModel(source: string): Model {
   return model;
 }
 
-export function compile(source: string) {
-  const model = readModel(source);
+function contract(model: Model) {
   const digest = modelDigest(model);
   const ir = JSON.stringify({ format: 2, digest, model }, null, 2) + '\n';
   const types = [
@@ -79,5 +79,15 @@ export function compile(source: string) {
     'export type Rules = { [D in keyof typeof model.decisions]: Rule<typeof model,D> };',
     '',
   ].join('\n');
-  return { ir, sql: postgresSchema(model), types, digest };
+  return { ir, types, digest };
+}
+
+// A projection of existing objects does not require a parallel SQL schema.
+export function compileContract(source: string) {
+  return contract(readModel(source));
+}
+
+export function compile(source: string) {
+  const model = readModel(source);
+  return { ...contract(model), sql: postgresSchema(model) };
 }

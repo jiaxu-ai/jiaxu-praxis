@@ -43,6 +43,11 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
+      # The Go target is compiled, vetted and run against preview() in test/go-parity.test.ts.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          cache: false
       - name: Check public source boundaries before installing dependencies
         run: node scripts/check-public.mjs
       - run: npm ci --ignore-scripts

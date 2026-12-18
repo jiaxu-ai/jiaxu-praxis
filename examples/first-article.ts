@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { tokenizer, tokTypes } from 'acorn';
 import { describe, instantToUs, preview, type Grant } from '@jiaxu/modeling';
 import { digest, model, type Rules, type Rows } from '../build/first-article/contract.ts';
 
@@ -105,6 +106,29 @@ export function demo(sample: Rows['reading'] = reading, spec = specification) {
     { version: 'v1', decide: inspect },
   );
 }
+
+function readSnapshot(): unknown {
+  const source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(0));
+  // JSON.parse enforces JSON syntax. Every key has one colon in the original
+  // token stream, but duplicate keys (even escaped aliases) collapse on parse.
+  let keys = 0;
+  const input: unknown = JSON.parse(source, (_, value: unknown) => {
+    if (value !== null && typeof value === 'object' && !Array.isArray(value))
+      keys += Object.keys(value).length;
+    return value;
+  });
+  for (const token of tokenizer(source, { ecmaVersion: 'latest' })) {
+    if (token.type === tokTypes.colon) keys--;
+    if (token.type === tokTypes.num) {
+      // The sign is a separate token. Check the digits before trusting the rounded value.
+      const digits = source.slice(token.start, token.end);
+      if (!/^\d+$/.test(digits) || !Number.isSafeInteger(Number(digits))) throw Error('Invalid integer');
+    }
+  }
+  if (keys !== 0) throw Error('Duplicate key');
+  return input;
+}
+
 // A local agent gets a host-selected task and may simulate evidence. It
 // cannot supply a grant, a callback, a database handle or a commit operation.
 if (import.meta.main && process.argv[2] === 'describe') {
@@ -113,7 +137,7 @@ if (import.meta.main && process.argv[2] === 'describe') {
   console.log(JSON.stringify({ subject: reading, links: { specification_id: specification } }));
 } else if (import.meta.main && process.argv[2] === 'preview') {
   try {
-    const input: unknown = JSON.parse(readFileSync(0, 'utf8'));
+    const input = readSnapshot();
     console.log(
       JSON.stringify(preview(model, 'inspect', grant, at, input, { version: 'v1', decide: inspect })),
     );

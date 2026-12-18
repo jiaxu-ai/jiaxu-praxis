@@ -51,7 +51,8 @@ export function problem(path, text) {
         id.startsWith('.') ||
         id.startsWith('node:') ||
         id === '@jiaxu/modeling' ||
-        id === '@jiaxu/modeling/compiler'
+        id === '@jiaxu/modeling/compiler' ||
+        id === '@jiaxu/modeling/go'
       )
         continue;
       if (!packages.has(id)) return 'unreviewed import';

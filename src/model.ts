@@ -12,6 +12,8 @@ export type Definition = Readonly<{
   select?: Readonly<Record<string, readonly string[]>>;
   answer?: Shape;
   intents?: Readonly<Record<string, Shape>>;
+  // Per intent: a projected subject field receives a validated parameter.
+  transitions?: Readonly<Record<string, Readonly<Record<string, string>>>>;
 }>;
 export type Model = Readonly<{
   namespace: string;
@@ -50,17 +52,22 @@ type View<M extends Model, K extends Key<M>, O extends keyof M['objects']> = M['
         Row<M, O>,
         Extract<keyof Row<M, O>, keyof Identity | (S[O] extends readonly (infer F)[] ? F : never)>
       >
-    : Row<M, O>
+    : never
   : Row<M, O>;
 type Link<M extends Model, K extends Key<M>, P extends string> = M['objects'][Target<M, K>][P &
   keyof M['objects'][Target<M, K>]];
-export type Facts<M extends Model, K extends Key<M>> = Readonly<{
-  subject: View<M, K, Target<M, K>>;
-  links: {
-    readonly [P in Via<M['decisions'][K]>]:
-      View<M, K, Ref<Link<M, K, P>> & keyof M['objects']> | Nullable<Link<M, K, P>>;
-  };
-}>;
+// Keep the subject and its links together when the host has not yet narrowed a decision key.
+export type Facts<M extends Model, K extends Key<M>> =
+  K extends Key<M>
+    ? Readonly<{
+        subject: View<M, K, Target<M, K>>;
+        links: {
+          readonly [P in Via<M['decisions'][K]>]:
+            | View<M, K, Ref<Link<M, K, P>> & keyof M['objects']>
+            | Nullable<Link<M, K, P>>;
+        };
+      }>
+    : never;
 
 type Proposal<I> = {
   [P in keyof I & string]: Readonly<{ kind: 'propose'; intent: P; params: Values<I[P]>; reason: string }>;
@@ -83,9 +90,7 @@ export type Rule<M extends Model, K extends Key<M>> = (
 // Scope columns retain their identity constraints even if the projection
 // omits the reference that established those constraints.
 export function entityFields(fields: Model['objects'][string]): ReadonlySet<string> {
-  return new Set(
-    Object.values(fields).flatMap((f) => ('ref' in f && f.entityField ? [f.entityField] : [])),
-  );
+  return new Set(Object.values(fields).flatMap((f) => ('ref' in f && f.entityField ? [f.entityField] : [])));
 }
 
 export function object(value: unknown): value is Record<string, unknown> {
@@ -138,7 +143,11 @@ function names(input: unknown): asserts input is string[] {
     throw Error('Expected unique identifiers');
 }
 function checkDecision(d: unknown, objects: Record<string, unknown>) {
-  if (!object(d) || !subset(d, ['on', 'via', 'select', 'answer', 'intents']) || !isIdentifier(d.on))
+  if (
+    !object(d) ||
+    !subset(d, ['on', 'via', 'select', 'answer', 'intents', 'transitions']) ||
+    !isIdentifier(d.on)
+  )
     throw Error('Invalid decision');
   const fields = objects[d.on];
   if (!object(fields)) throw Error('Unknown subject');
@@ -155,12 +164,12 @@ function checkDecision(d: unknown, objects: Record<string, unknown>) {
     }
   }
   if ('select' in d) {
-    if (!object(d.select)) throw Error('Invalid projection');
+    if (!object(d.select) || !exact(d.select, [...visible]))
+      throw Error('Invalid projection: select must name every participating type');
     for (const [type, keys] of Object.entries(d.select)) {
       names(keys);
       const all = objects[type];
       if (
-        !visible.has(type) ||
         !object(all) ||
         keys.some((k) => !Object.hasOwn(all, k)) ||
         (type === d.on && [...required].some((k) => !keys.includes(k)))
@@ -182,6 +191,34 @@ function checkDecision(d: unknown, objects: Record<string, unknown>) {
     for (const [name, params] of Object.entries(d.intents)) {
       identifier(name);
       shape(params);
+    }
+  }
+  if ('transitions' in d) {
+    if (!object(d.transitions) || !Object.keys(d.transitions).length || !object(d.intents))
+      throw Error('Expected transitions on declared intents');
+    const scope = entityFields(fields as Model['objects'][string]);
+    const projection = object(d.select) ? d.select[d.on] : undefined;
+    for (const [intent, changes] of Object.entries(d.transitions)) {
+      const params = Object.hasOwn(d.intents, intent) ? d.intents[intent] : undefined;
+      if (!object(params) || !object(changes) || !Object.keys(changes).length)
+        throw Error('Unknown or empty transition: ' + intent);
+      for (const [target, key] of Object.entries(changes)) {
+        const f = Object.hasOwn(fields, target) ? fields[target] : undefined;
+        const v = isIdentifier(key) && Object.hasOwn(params, key) ? params[key] : undefined;
+        if (
+          !field(f) ||
+          !field(v) ||
+          'ref' in f ||
+          'ref' in v ||
+          f.type !== v.type ||
+          f.nullable ||
+          v.nullable ||
+          scope.has(target) ||
+          !['int', 'bool'].includes(f.type) ||
+          (Array.isArray(projection) && !projection.includes(target))
+        )
+          throw Error('Invalid transition field: ' + target);
+      }
     }
   }
 }
