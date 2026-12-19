@@ -35,7 +35,30 @@ export const index: Rules['index'] = ({ subject: s }, nowUs) => {
 };
 ```
 
-The [branch test](../test/transition.test.ts) shows how to use the validated `changes` returned by `preview`. A transition maps projected subject fields to declared parameters of one intent. Only required integer and boolean fields with matching types can change. Identity, revision, references, scope keys and hidden fields are protected. Keep the baseline for comparison, apply the changes to a fresh copy, and evaluate each step against its own explicit time. No result grants permission to edit data.
+The [branch test](../test/transition.test.ts) shows how to use the validated `changes` returned by `preview`. A transition maps projected subject fields to declared parameters of one intent, either directly (`{ used: 'next' }`) or as integer increments (`{ free: { sub: 'qty' }, reserved: { add: 'qty' } }`). Only required integer and boolean fields with matching types can change, and `add`/`sub` deltas require non-null integer fields and parameters. Identity, revision, references, scope keys and hidden fields are protected. Keep the baseline for comparison, apply the changes to a fresh copy, and evaluate each step against its own explicit time. No result grants permission to edit data.
+
+## Invariants, structured needs and gap answers
+
+A model can declare post-state invariants per object (`invariants: { bin: ... }`) or per decision (`invariants: { ... }`), alongside structured missing-evidence catalogs (`needs`) and multi-field `answer` shapes:
+
+```ts
+invariants: {
+  bin: { nonNegative: ['free', 'reserved'], conserve: [['free', 'reserved']] },
+},
+decisions: {
+  allocate: {
+    on: 'bin',
+    needs: { cycle_count: { missing: ['counted', 'free'], suppliedBy: 'warehouse_counter' } },
+    answer: { confirmable: { type: 'int' }, gap: { type: 'int' }, missing_fact: { type: 'text' } },
+    intents: { reserve_stock: { qty: { type: 'int' } } },
+    transitions: { reserve_stock: { free: { sub: 'qty' }, reserved: { add: 'qty' } } },
+  },
+}
+```
+
+- **Post-state invariants**: Every `propose` transition evaluates `add`/`sub` in safe-integer arithmetic (refusing overflow beyond `±(2^53 - 1)` with `deny` / `invalid_result`), checks `nonNegative` (`after[f] >= 0`), and checks `conserve` (`sum_before === sum_after` in exact integer arithmetic). If any invariant fails—including a transition accidentally mapped to a non-conserving parameter—both `preview()` and Go `Decide` / `Step` refuse with `deny` and code `invariant_violated`, omitting `changes` and leaving the input copy untouched.
+- **Structured `needs`**: When `needs` is declared on a decision, TypeScript and Go restrict `need` codes to the declared keys and automatically attach `missing` and `suppliedBy` to returned `need` outcomes. Decisions without `needs` retain open `need` codes.
+- **Confirmable-plus-gap `answer`**: Multi-field `answer` shapes carry integer, boolean and literal text fields in both TypeScript and Go, including local `const` arithmetic inside guard blocks.
 
 ## Build for a Go host
 
@@ -70,8 +93,10 @@ Comparing TS with Go shows only that the compiler preserved the rule. Both sides
 
 A preview of a branch that applied earlier `changes` still cites the baseline revision in its evidence. Only `trace.inputDigest` differs. Before treating a result as a statement about current facts, compare that digest with the stored snapshot, or give each hypothetical branch its own revision in the grant. Simulated changes stay out of transactions: a host reloads the facts and decides again under its own locks.
 
-## Compare paths with Go
+## Compare paths and multi-step trajectories
 
 `policy.Step(s, nowUs)` evaluates one authorized value copy and returns the next input and the decision. Only a proposal with declared assignments changes the returned copy. Keep the original input for another branch. Supply the evaluation time on each step. Callers cannot hand Step an arbitrary patch.
 
-The host owns shared resources, baseline refresh, scope and transaction checks. Never persist a simulated copy as a real operation. Regenerate artifacts when adopting Step because the program digest changes. Retain the old version for replay.
+For multi-step scenarios across explicit evaluation timestamps `clocksUs`, use `simulate(model, key, grant, clocksUs, input, binding)` in TypeScript and `policy.Simulate(initial, clocksUs)` in Go. Both start from an isolated copy of the baseline input, mark step `0` with `hypothetical: false` and subsequent steps along the unexecuted branch with `hypothetical: true`, advance state on valid `propose` transitions after invariant checks, and halt as soon as a step returns `answer`, `need` or `deny`.
+
+The host owns shared resources, baseline refresh, scope and transaction checks. Never persist a simulated copy as a real operation. Regenerate artifacts when adopting Step or Simulate because the program digest changes. Retain the old version for replay.

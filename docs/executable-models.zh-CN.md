@@ -13,7 +13,30 @@ intents: { rotate: { next: { type: 'int' } } },
 transitions: { rotate: { used: 'next' } },
 ```
 
-声明的含义是让主体字段 used 接收意图 rotate 的参数 next。只有通过校验的提议才会得到对应的 changes。允许变化的目标仅限本次可见且类型一致的必填整数和布尔字段。标识、版本、作用域、引用和隐藏字段不可改。宿主决定是否把变化应用到新的分支。原快照、假设变化、真实回执和后续观测要分别留存。
+声明的含义是让主体字段 used 接收意图 rotate 的参数 next。`transitions` 也支持在必填整数字段与参数之间声明增量变化（如 `{ free: { sub: 'qty' }, reserved: { add: 'qty' } }`）。只有通过校验的提议才会得到对应的 changes。允许变化的目标仅限本次可见且类型一致的必填整数和布尔字段。标识、版本、作用域、引用和隐藏字段不可改。宿主决定是否把变化应用到新的分支。原快照、假设变化、真实回执和后续观测要分别留存。
+
+## 状态不变量、结构化补证与缺口答复
+
+模型可在对象级（`model.invariants`）或判断级（`decision.invariants`）声明后置状态不变量，同时声明结构化补证目录（`needs`）与包含可确认量及缺口的 `answer`：
+
+```ts
+invariants: {
+  bin: { nonNegative: ['free', 'reserved'], conserve: [['free', 'reserved']] },
+},
+decisions: {
+  allocate: {
+    on: 'bin',
+    needs: { cycle_count: { missing: ['counted', 'free'], suppliedBy: 'warehouse_counter' } },
+    answer: { confirmable: { type: 'int' }, gap: { type: 'int' }, missing_fact: { type: 'text' } },
+    intents: { reserve_stock: { qty: { type: 'int' } } },
+    transitions: { reserve_stock: { free: { sub: 'qty' }, reserved: { add: 'qty' } } },
+  },
+}
+```
+
+- **后置状态不变量**：`add`/`sub` 按安全整数算术求值（超出 `±(2^53 - 1)` 时拒绝并返回 `invalid_result`），随后检查 `nonNegative`（变化后字段 `>= 0`）与 `conserve`（组内字段在变化前后的精确整数总和相等）。一旦违反不变量（包括把状态变化误绑到不守恒的参数），TS `preview()` 与 Go `Decide` / `Step` 均确定性地返回 `deny`（`invariant_violated`），不产生 `changes`，输入副本保持原状。
+- **结构化 `needs`**：声明 `needs` 后，TS 类型与 Go 编译器都会将 `need` 的 `code` 约束在已声明范围内，并在返回结果中自动填入 `missing` 与 `suppliedBy`；未声明 `needs` 的判断保持原有行为。
+- **可确认部分与缺口 `answer`**：多字段 `answer` 支持整型、布尔与字面量文本字段，Go 目标同样支持在条件块内绑定局部整型常量计算缺口。
 
 ## 一份定义生成多种产物
 
@@ -47,8 +70,10 @@ TS 与 Go 结果一致，只说明编译器保留了规则。两端来自同一�
 
 在应用过前一步 `changes` 的分支上试算，证据里仍标着基线版本，只有 `trace.inputDigest` 不同。在把结果当作对当前事实的判断之前，先比对这个摘要与已存快照，或在授权中给每个假设分支签发单独的版本。模拟出的变化不进入事务：宿主在自己的锁内重新取证、重新判断。
 
-## 在 Go 中比较两条路径
+## 在 TS 与 Go 中比较路径与多步推演
 
 `policy.Step(s, nowUs)` 按值接收一份已授权的输入，调用生成的判断，仅把本次提议中声明的字段变化放到返回副本。保留起点，可从同一份输入尝试不同的先后顺序。继续推演时传入上一步的副本，每步明确时间。答复、补证、拒绝和无变化声明的提议保留输入。调用方不能向 Step 传入自己拼装的变化。
 
-这是单个对象的一步纯计算。多个对象共享的数量只能在同一方案中计算一次。接入方负责选择基线、检查证据版本、隔离分支与重新取证。正式签发需要独立授权和事务内复核，不能把模拟副本直接落账。增加 Step 后程序摘要会改变，更新时需重新生成并保留历史版本。
+需要对一组显式时间点 `clocksUs` 连续推演时，可在 TS 中调用 `simulate(model, key, grant, clocksUs, input, binding)`，或在生成的 Go 代码中调用 `policy.Simulate(initial, clocksUs)`。两者都从基线副本出发，第 `0` 步标记 `hypothetical: false`，后续基于未执行提议继续推演的分支步标记 `hypothetical: true`；仅在提议通过不变量核验后推进状态，一旦某一步返回 `answer`、`need` 或 `deny`（含 `invariant_violated` 与越界时钟）即刻停止，绝不改动原始基线输入。
+
+这是单个对象的纯计算。多个对象共享的数量只能在同一方案中计算一次。接入方负责选择基线、检查证据版本、隔离分支与重新取证。正式签发需要独立授权和事务内复核，不能把模拟副本直接落账。程序结构更新后摘要会改变，升级时需重新生成并保留历史版本。

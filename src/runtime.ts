@@ -1,5 +1,6 @@
 import {
   digestOf,
+  effectiveInvariants,
   entityFields,
   exact,
   identityFields,
@@ -7,7 +8,8 @@ import {
   modelDigest,
   object,
   positive,
-  validate,
+   validate,
+  validText,
 } from './model.js';
 import type {
   Decision,
@@ -15,11 +17,14 @@ import type {
   Facts,
   Field,
   Identity,
+  Invariants,
   Key,
   Model,
+  Need,
   Refusal,
   Row,
   Rule,
+  Transition,
 } from './model.js';
 
 // The host authenticates the actor, projects readable fields and issues a
@@ -46,13 +51,44 @@ export type Trace = Readonly<{
   evaluatedAtUs: number;
   inputDigest: string;
 }>;
-export type Preview<D> = Decision<D> &
-  Readonly<{
-    mode: 'simulation';
-    evidence: readonly Evidence[];
-    trace: Trace | null;
-    changes?: Readonly<Record<string, number | boolean>>;
-  }>;
+type EvaluatedNeed<D> = Definition extends D
+  ? Readonly<{ kind: 'need'; code: string; reason: string; missing?: readonly string[]; suppliedBy?: string }>
+  : D extends { needs: infer N extends Record<string, Need> }
+    ? {
+        readonly [C in keyof N & string]: Readonly<{
+          kind: 'need';
+          code: C;
+          reason: string;
+          missing: readonly string[];
+          suppliedBy: N[C]['suppliedBy'];
+        }>;
+      }[keyof N & string]
+    : Readonly<{ kind: 'need'; code: string; reason: string; missing?: undefined; suppliedBy?: undefined }>;
+type EvaluatedDecision<D> = Exclude<Decision<D>, { kind: 'need' }> | EvaluatedNeed<D>;
+export type Preview<D> =
+  | (EvaluatedDecision<D> &
+      Readonly<{
+        mode: 'simulation';
+        evidence: readonly Evidence[];
+        trace: Trace;
+        changes?: Readonly<Record<string, number | boolean>>;
+      }>)
+  | (Refusal &
+      Readonly<{
+        mode: 'simulation';
+        evidence: readonly Evidence[];
+        trace: null;
+        changes?: undefined;
+        missing?: undefined;
+        suppliedBy?: undefined;
+      }>);
+export type SimulationStep<M extends Model, K extends Key<M>> = Readonly<{
+  step: number;
+  nowUs: number;
+  hypothetical: boolean;
+  next: Facts<M, K>['subject'] | undefined;
+  decision: Preview<M['decisions'][K]>;
+}>;
 type Snapshot = RecordKey & Record<string, unknown>;
 type Fields = Model['objects'][string];
 
@@ -77,9 +113,6 @@ function validDate(v: string): boolean {
     Number.isFinite(Date.parse(v)) &&
     new Date(v).toISOString().slice(0, 10) === v
   );
-}
-function validText(v: unknown): v is string {
-  return typeof v === 'string' && !/[\uD800-\uDFFF]/u.test(v) && !v.includes('\0');
 }
 const INSTANT =
   /^(\d{4})-(\d\d)-(\d\d)T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.(\d{1,6}))?(Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/;
@@ -281,6 +314,7 @@ export function describe<M extends Model, K extends Key<M>>(model: M, key: K, gr
       ...Object.keys(fields).filter((k) => scopes.has(k) || 'ref' in fields[k]!),
     ];
   }
+  const invariants = effectiveInvariants(model, d);
   return structuredClone({
     namespace: model.namespace,
     version: model.version,
@@ -293,6 +327,8 @@ export function describe<M extends Model, K extends Key<M>>(model: M, key: K, gr
     ...(d.answer ? { answer: d.answer } : {}),
     ...(d.intents ? { intents: d.intents } : {}),
     ...(d.transitions ? { transitions: d.transitions } : {}),
+    ...(invariants ? { invariants } : {}),
+    ...(d.needs ? { needs: d.needs } : {}),
   });
 }
 
@@ -360,8 +396,12 @@ function payload(shape: Fields, v: unknown) {
 function resultOf(d: Definition, r: unknown): Decision<Definition> | undefined {
   if (!object(r) || !validText(r.reason) || !r.reason.trim()) return;
   const { kind, reason } = r;
-  if ((kind === 'deny' || kind === 'need') && isIdentifier(r.code) && exact(r, ['kind', 'code', 'reason']))
+  if (kind === 'deny' && isIdentifier(r.code) && exact(r, ['kind', 'code', 'reason']))
     return { kind, code: r.code, reason };
+  if (kind === 'need' && isIdentifier(r.code) && exact(r, ['kind', 'code', 'reason'])) {
+    if (d.needs && !Object.hasOwn(d.needs, r.code)) return;
+    return { kind, code: r.code, reason };
+  }
   if (kind === 'answer') {
     if (!d.answer && isIdentifier(r.code) && exact(r, ['kind', 'code', 'reason']))
       return { kind, code: r.code, reason };
@@ -393,7 +433,7 @@ export function preview<M extends Model, K extends Key<M>>(
   grant: Grant,
   nowUs: number,
   input: unknown,
-  binding: Binding<M, NoInfer<K>>,
+  binding: Binding<NoInfer<M>, NoInfer<K>>,
 ): Preview<M['decisions'][K]> {
   if (!permitted(model, key, grant, nowUs) || binding.version !== grant.ruleVersion)
     return failure('deny', 'not_authorized');
@@ -420,28 +460,104 @@ export function preview<M extends Model, K extends Key<M>>(
     inputDigest: digestOf(facts),
   });
   const definition = structuredClone(d);
+  const invariants = effectiveInvariants(model, definition);
   const result = resultOf(definition, binding.decide(facts as Facts<M, K>, nowUs));
   if (!result) return failure('deny', 'invalid_result');
+  let needDetails: Readonly<{ missing: readonly string[]; suppliedBy: string }> | undefined;
+  if (result.kind === 'need' && definition.needs) {
+    const spec = definition.needs[result.code];
+    if (!spec) return failure('deny', 'invalid_result');
+    needDetails = { missing: Object.freeze([...spec.missing]), suppliedBy: spec.suppliedBy };
+  }
   // Derived only from the validated proposal, never from caller-supplied patches.
   let changes: Readonly<Record<string, number | boolean>> | undefined;
   if (result.kind === 'propose') {
-    const transition = definition.transitions?.[result.intent];
+    const transition: Readonly<Record<string, Transition>> | undefined = definition.transitions?.[result.intent];
     if (transition) {
       const patch: Record<string, number | boolean> = {};
-      for (const [field, param] of Object.entries(transition)) {
-        const value = result.params[param];
-        if (typeof value !== 'number' && typeof value !== 'boolean') return failure('deny', 'invalid_result');
-        patch[field] = value;
+      for (const [field, spec] of Object.entries(transition)) {
+        if (typeof spec === 'string') {
+          const value = result.params[spec];
+          if (typeof value !== 'number' && typeof value !== 'boolean') return failure('deny', 'invalid_result');
+          patch[field] = value;
+        } else {
+          const param = 'add' in spec ? spec.add : spec.sub;
+          const delta = result.params[param];
+          const current = subject[field];
+          if (typeof delta !== 'number' || typeof current !== 'number') return failure('deny', 'invalid_result');
+          const next = 'add' in spec ? current + delta : current - delta;
+          if (!Number.isSafeInteger(next)) return failure('deny', 'invalid_result');
+          patch[field] = next === 0 ? 0 : next;
+        }
       }
+      if (!satisfiesInvariants(invariants, subject, patch)) return failure('deny', 'invariant_violated');
       changes = Object.freeze(patch);
     }
   }
   // The closed output validator narrowed the dynamic payload to this declaration.
   return Object.freeze({
     ...result,
+    ...(needDetails ?? {}),
     ...(changes ? { changes } : {}),
     mode: 'simulation' as const,
     evidence: linked.evidence,
     trace,
   }) as Preview<M['decisions'][K]>;
+}
+
+function satisfiesInvariants(
+  invariants: Invariants | undefined,
+  before: Snapshot,
+  patch: Record<string, number | boolean>,
+): boolean {
+  if (!invariants) return true;
+  const after = (field: string): number => (Object.hasOwn(patch, field) ? patch[field] : before[field]) as number;
+  for (const field of invariants.nonNegative ?? []) {
+    if (after(field) < 0) return false;
+  }
+  for (const group of invariants.conserve ?? []) {
+    let beforeSum = 0n;
+    let afterSum = 0n;
+    for (const field of group) {
+      beforeSum += BigInt(before[field] as number);
+      afterSum += BigInt(after(field));
+    }
+    if (beforeSum !== afterSum) return false;
+  }
+  return true;
+}
+
+export function simulate<M extends Model, K extends Key<M>>(
+  model: M,
+  key: K,
+  grant: Grant,
+  clocksUs: readonly number[],
+  input: unknown,
+  binding: Binding<NoInfer<M>, NoInfer<K>>,
+): readonly SimulationStep<M, K>[] {
+  validate(model);
+  if (!Array.isArray(clocksUs)) throw Error('Expected an array of evaluation timestamps');
+  const d = Object.hasOwn(model.decisions, key) ? model.decisions[key] : undefined;
+  let currentSubject: Snapshot | undefined =
+    d && object(input) && Object.hasOwn(model.objects, d.on) ? row(model, d, d.on, input.subject) : undefined;
+  let currentInput: unknown = input;
+  const steps: SimulationStep<M, K>[] = [];
+  for (const [i, nowUs] of clocksUs.entries()) {
+    const decision = preview(model, key, grant, nowUs, currentInput, binding);
+    if (decision.kind === 'propose' && decision.changes && currentSubject && object(input)) {
+      currentSubject = Object.freeze({ ...currentSubject, ...decision.changes });
+      currentInput = { subject: currentSubject, links: input.links };
+    }
+    steps.push(
+      Object.freeze({
+        step: i,
+        nowUs,
+        hypothetical: i > 0,
+        next: currentSubject as Facts<M, K>['subject'] | undefined,
+        decision,
+      }),
+    );
+    if (decision.kind !== 'propose') break;
+  }
+  return Object.freeze(steps);
 }

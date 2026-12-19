@@ -22,10 +22,10 @@ This release is a first-stage prototype. The seven core capabilities stand as fo
 | --- | --- | --- |
 | Type system | Integers, booleans, text, dates, UTC microsecond instants, nullable values and references | Units, precision, business constraints |
 | Objects and relations | Objects, references, cross-scope references, explicit projections per decision | Richer and historical relations, set completeness. Read-only linked objects with identity and revision in the Go target |
-| Functions and constraints | Restricted pure decisions returning answer, need, deny or propose | Declared constraints. A need names the missing fact and who can supply it. An answer can carry the confirmable part next to the gap |
-| Actions and intents | Intent contracts. Transitions predict the state after a proposal | Changes written as increments, a typed apply function, and constraint checks on the resulting state |
+| Functions and constraints | Restricted pure decisions returning answer, need, deny or propose. Declared post-state invariants (`nonNegative`, `conserve`), structured `needs` (`missing`, `suppliedBy`) and confirmable-plus-gap `answer` payloads | Cross-object declarative constraints |
+| Actions and intents | Intent contracts. Direct and increment (`add`, `sub`) transitions checked against declared invariants | Multi-object coordinated transitions |
 | Compiler and IR | Model IR, TypeScript contracts, DDL for an empty schema, a restricted Go target | IR for business logic. Bindings from model fields to existing authoritative data, so existing objects are imported rather than redefined |
-| Simulation and verification | Single-step preview, branches from one baseline, TS/Go comparison | Multi-step and time-based scenarios, hypothetical input marked apart from baseline evidence, predictions compared with observations |
+| Simulation and verification | Single-step `preview`, multi-step `simulate` and `policy.Simulate` marking hypothetical branch steps, TS/Go comparison | Predictions compared with later observations |
 | Runtime interfaces | Authorized snapshots, evidence references, replay | Connection to real operations, authorization and feedback |
 
 ## Try it locally

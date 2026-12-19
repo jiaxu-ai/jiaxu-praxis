@@ -9,8 +9,9 @@ import (
 
 func main() {
 	var batch []struct {
-		NowUs   int64
-		Subject policy.Input
+		NowUs    int64
+		ClocksUs []int64
+		Subject  policy.Input
 	}
 	in := json.NewDecoder(os.Stdin)
 	in.DisallowUnknownFields()
@@ -20,10 +21,19 @@ func main() {
 	type projected struct {
 		Next     policy.Input
 		Decision policy.Decision
+		Steps    []policy.StepOutcome `json:",omitempty"`
 	}
 	out := make([]projected, len(batch))
 	for i, c := range batch {
-		out[i].Next, out[i].Decision = policy.Step(c.Subject, c.NowUs)
+		if c.ClocksUs != nil {
+			baseline := c.Subject
+			out[i].Steps = policy.Simulate(c.Subject, c.ClocksUs)
+			if c.Subject != baseline {
+				panic("baseline mutated")
+			}
+		} else {
+			out[i].Next, out[i].Decision = policy.Step(c.Subject, c.NowUs)
+		}
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
 		panic(err)

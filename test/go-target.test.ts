@@ -168,3 +168,68 @@ test('neither a declaration nor a rule can execute attached code during compilat
     assert.equal(Object.hasOwn(globalThis, marker), false);
   }
 });
+
+test('Go target enforces declared need codes and compiles increment transitions, invariants and Simulate', () => {
+  const stockModel = {
+    namespace: 'inventory',
+    version: 1,
+    objects: {
+      bin: {
+        free: { type: 'int' },
+        reserved: { type: 'int' },
+        requested: { type: 'int' },
+        counted: { type: 'bool' },
+      },
+    },
+    invariants: {
+      bin: {
+        nonNegative: ['free', 'reserved'],
+        conserve: [['free', 'reserved']],
+      },
+    },
+    decisions: {
+      allocate: {
+        on: 'bin',
+        needs: {
+          cycle_count: { missing: ['counted', 'free'], suppliedBy: 'warehouse_counter' },
+        },
+        answer: {
+          confirmable: { type: 'int' },
+          gap: { type: 'int' },
+          missing_fact: { type: 'text' },
+        },
+        intents: {
+          reserve_stock: { qty: { type: 'int' } },
+        },
+        transitions: {
+          reserve_stock: {
+            free: { sub: 'qty' },
+            reserved: { add: 'qty' },
+          },
+        },
+      },
+    },
+  } as const;
+  const stockSource = declare(stockModel);
+  const allocate = `export const allocate = ({ subject: s }, nowUs: number) => {
+    if (!s.counted) return { kind: "need", code: "cycle_count", reason: "Verify physical count." };
+    if (s.free < s.requested) {
+      const confirmable = s.free;
+      const gap = s.requested - confirmable;
+      return {
+        kind: "answer",
+        value: { confirmable: confirmable, gap: gap, missing_fact: "replenishment_receipt" },
+        reason: "Partial stock on hand."
+      };
+    }
+    return { kind: "propose", intent: "reserve_stock", params: { qty: s.requested }, reason: "Reserve stock." };
+  };`;
+  const { go } = compileGo(stockSource, allocate);
+  assert.match(go, /Missing:\[\]string\{"counted", "free"\}, SuppliedBy:"warehouse_counter"/);
+  assert.match(go, /refuse\("invariant_violated"\)/);
+  assert.match(go, /func Simulate\(s Input, clocksUs \[\]int64\) \[\]StepOutcome/);
+
+  // Undeclared need code is rejected at Go compile time when needs is declared.
+  const badNeed = allocate.replace('"cycle_count"', '"unlisted_need"');
+  assert.throws(() => compileGo(stockSource, badNeed), /undeclared need code/);
+});
