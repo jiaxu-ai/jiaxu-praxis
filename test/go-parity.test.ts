@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { modelDigest, preview, simulate, type Model } from '@jiaxu/modeling';
+import { modelDigest, preview, reconcile, simulate, type Model } from '@jiaxu/modeling';
 import { compileGo } from '@jiaxu/modeling/go';
 
 const go = (() => {
@@ -530,5 +530,762 @@ test(
     ];
 
     await compare(faultyStock, transfer, cases, trajectories);
+  },
+);
+
+type LinkedRecord = Record<string, number | boolean | string> | null;
+type LinkedCase = {
+  nowUs: number;
+  subject: Record<string, number | boolean>;
+  links: Record<string, LinkedRecord>;
+  expect?: unknown;
+};
+type LinkedTrajectoryCase = {
+  clocksUs: number[];
+  subject: Record<string, number | boolean>;
+  links: Record<string, LinkedRecord>;
+  expectSteps?: unknown[];
+};
+type ReconcileCase = {
+  predicted: Record<string, number | boolean>;
+  observed: Record<string, number | boolean>;
+  links?: Record<string, LinkedRecord>;
+  expect?: { matched: boolean; drifts: unknown[] };
+};
+
+async function compareLinkedAndReconcile(
+  model: Model,
+  rule: string,
+  decisionKey: string,
+  cases: LinkedCase[],
+  trajectories: LinkedTrajectoryCase[],
+  reconcileCases: ReconcileCase[],
+) {
+  const source = 'export default ' + JSON.stringify(model) + ' as const;';
+  const { go: program, manifest } = compileGo(source, rule, decisionKey);
+  assert.doesNotMatch(program, /\bimport\b/);
+  const dir = mkdtempSync(join(tmpdir(), 'praxis-go-'));
+  try {
+    writeFileSync(join(dir, 'go.mod'), 'module parity\n\ngo 1.24\n');
+    execFileSync('mkdir', [join(dir, 'policy')]);
+    writeFileSync(join(dir, 'policy/generated.go'), program);
+    writeFileSync(join(dir, 'main.go'), runner);
+    writeFileSync(join(dir, 'rule.mts'), rule);
+    const env = { ...process.env, GOWORK: 'off', GOPROXY: 'off', GOFLAGS: '-mod=mod' };
+    execFileSync('gofmt', ['-l', '.'], { cwd: dir, env });
+    execFileSync('go', ['vet', './...'], { cwd: dir, env, stdio: 'pipe' });
+
+    const d = model.decisions[decisionKey]!;
+    const via = d.via ?? [];
+    const hasVia = via.length > 0;
+    const toGoInput = (subject: Record<string, number | boolean>, links?: Record<string, LinkedRecord>) =>
+      hasVia ? { ...subject, links: links ?? {} } : subject;
+
+    const payload = [
+      ...cases.map((c) => ({ NowUs: c.nowUs, Subject: toGoInput(c.subject, c.links) })),
+      ...trajectories.map((t) => ({ ClocksUs: t.clocksUs, Subject: toGoInput(t.subject, t.links) })),
+      ...reconcileCases.map((r) => ({
+        Predicted: toGoInput(r.predicted, r.links),
+        Observed: toGoInput(r.observed, r.links),
+      })),
+    ];
+
+    const results = JSON.parse(
+      execFileSync('go', ['run', '.'], {
+        cwd: dir,
+        env,
+        input: JSON.stringify(payload),
+        encoding: 'utf8',
+      }),
+    ) as Record<string, unknown>[];
+
+    const decide = (await import(pathToFileURL(join(dir, 'rule.mts')).href))[manifest.decision];
+    const identity = { tenant_id: 1, entity_id: 1, id: 1, revision: 'r1' };
+    const grant = {
+      ...identity,
+      actor: 'fixture',
+      namespace: model.namespace,
+      version: model.version,
+      modelDigest: manifest.modelDigest,
+      ruleVersion: manifest.digest,
+      decision: manifest.decision,
+      expiresUs: max,
+    };
+
+    const toTsSnapshot = (subject: Record<string, number | boolean>, links: Record<string, LinkedRecord>) => {
+      const subjectRefs: Record<string, number | null> = {};
+      const tsLinks: Record<string, unknown> = {};
+      for (const [idx, edge] of via.entries()) {
+        const refField = model.objects[d.on]![edge]!;
+        const raw = links[edge];
+        if (raw === null) {
+          subjectRefs[edge] = refField.nullable ? null : idx + 100;
+          tsLinks[edge] = null;
+        } else {
+          const fallbackId = idx + 100;
+          const linkId =
+            typeof raw?.id === 'number' && Number.isSafeInteger(raw.id) && raw.id > 0 ? raw.id : fallbackId;
+          subjectRefs[edge] = linkId;
+          const isShared = 'ref' in refField && model.shared?.includes(refField.ref) === true;
+          tsLinks[edge] = isShared
+            ? { tenant_id: 1, ...raw }
+            : { tenant_id: 1, entity_id: 1, ...raw };
+        }
+      }
+      return {
+        subject: { ...identity, ...subjectRefs, ...subject },
+        links: tsLinks,
+      };
+    };
+
+    cases.forEach((c, i) => {
+      const ts = preview(model, manifest.decision, grant, c.nowUs, toTsSnapshot(c.subject, c.links), {
+        version: manifest.digest,
+        decide,
+      });
+      const { trace, mode, evidence, ...outcome } = ts as Record<string, unknown>;
+      const context = JSON.stringify(c);
+      assert.deepEqual(
+        results[i],
+        {
+          Next: toGoInput({ ...c.subject, ...(ts.changes ?? {}) }, c.links),
+          Decision: outcome,
+        },
+        context,
+      );
+      if (c.expect) assert.deepEqual(outcome, c.expect, context);
+    });
+
+    trajectories.forEach((t, j) => {
+      const snapshot = toTsSnapshot(t.subject, t.links);
+      const baseline = structuredClone(snapshot);
+      const tsSteps = simulate(model, manifest.decision, grant, t.clocksUs, snapshot, {
+        version: manifest.digest,
+        decide,
+      });
+      assert.deepEqual(snapshot, baseline);
+      const normalizedTsSteps = tsSteps.map((s) => {
+        const { trace, mode, evidence, ...decision } = s.decision as Record<string, unknown>;
+        const nextSubject: Record<string, number | boolean> = {};
+        for (const k of Object.keys(t.subject)) {
+          nextSubject[k] = (s.next as Record<string, number | boolean>)[k]!;
+        }
+        return {
+          step: s.step,
+          nowUs: s.nowUs,
+          hypothetical: s.hypothetical,
+          next: toGoInput(nextSubject, t.links),
+          decision,
+        };
+      });
+      const goEntry = results[cases.length + j] as { Steps?: unknown[] };
+      const goSteps = goEntry.Steps ?? [];
+      const context = JSON.stringify(t);
+      assert.deepEqual(goSteps, normalizedTsSteps, context);
+      if (t.expectSteps) assert.deepEqual(normalizedTsSteps, t.expectSteps, context);
+    });
+
+    const subjectProjection = (
+      d.select ? d.select[d.on]! : Object.keys(model.objects[d.on]!).sort()
+    ).filter((k) => !via.includes(k));
+
+    reconcileCases.forEach((r, k) => {
+      const goEntry = results[cases.length + trajectories.length + k] as {
+        Reconciliation?: { matched: boolean; drifts?: unknown[] };
+      };
+      const goRec = {
+        matched: goEntry.Reconciliation!.matched,
+        drifts: goEntry.Reconciliation!.drifts ?? [],
+      };
+      const allSafe = [...Object.values(r.predicted), ...Object.values(r.observed)].every(
+        (v) => typeof v === 'boolean' || Number.isSafeInteger(v),
+      );
+      if (allSafe) {
+        const tsRec = reconcile(model, d.on, r.predicted, r.observed, subjectProjection);
+        assert.deepEqual(goRec, { matched: tsRec.matched, drifts: tsRec.drifts }, JSON.stringify(r));
+      }
+      if (r.expect) assert.deepEqual(goRec, r.expect, JSON.stringify(r));
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test(
+  'read-only linked objects (required + nullable), multi-decision compileGo and Reconcile match in TS and Go',
+  { skip },
+  async () => {
+    const shipmentModel = {
+      namespace: 'shipment',
+      version: 1,
+      objects: {
+        lot: {
+          available: { type: 'int' },
+          quarantined: { type: 'bool' },
+          warehouse_tag: { type: 'text' },
+        },
+        review: {
+          approved: { type: 'bool' },
+          valid_until_us: { type: 'int' },
+          reviewer: { type: 'text' },
+        },
+        allocation: {
+          lot: { ref: 'lot' },
+          review: { ref: 'review', nullable: true },
+          free: { type: 'int' },
+          reserved: { type: 'int' },
+          requested: { type: 'int' },
+          counted: { type: 'bool' },
+          order_code: { type: 'text' },
+        },
+      },
+      invariants: {
+        allocation: {
+          nonNegative: ['free', 'reserved'],
+          conserve: [['free', 'reserved']],
+        },
+      },
+      decisions: {
+        release: {
+          on: 'allocation',
+          via: ['lot', 'review'],
+          select: {
+            allocation: ['lot', 'review', 'free', 'reserved', 'requested', 'counted'],
+            lot: ['available', 'quarantined'],
+            review: ['approved', 'valid_until_us'],
+          },
+          needs: {
+            cycle_count: {
+              missing: ['counted', 'free'],
+              suppliedBy: 'warehouse_counter',
+            },
+            quality_review: {
+              missing: ['review.approved', 'review.valid_until_us'],
+              suppliedBy: 'quality_desk',
+            },
+          },
+          answer: {
+            confirmable: { type: 'int' },
+            gap: { type: 'int' },
+            lot_revision: { type: 'text' },
+          },
+          intents: {
+            stage_shipment: { qty: { type: 'int' } },
+          },
+          transitions: {
+            stage_shipment: {
+              free: { sub: 'qty' },
+              reserved: { add: 'qty' },
+            },
+          },
+        },
+        stock_check: {
+          on: 'allocation',
+          select: {
+            allocation: ['free', 'reserved', 'counted'],
+          },
+          answer: {
+            total: { type: 'int' },
+          },
+        },
+      },
+    } as const satisfies Model;
+
+    const releaseRule = `export const release = ({ subject: s, links: l }, nowUs: number) => {
+  if (!s.counted) return { kind: 'need', code: 'cycle_count', reason: 'Verify physical count.' };
+  if (l.lot.quarantined) return { kind: 'deny', code: 'lot_quarantined', reason: 'Lot is under quarantine.' };
+  if (l.review === null || !l.review.approved || l.review.valid_until_us < nowUs) {
+    return { kind: 'need', code: 'quality_review', reason: 'Valid quality review required.' };
+  }
+  if (s.requested <= 0) return { kind: 'deny', code: 'invalid_request', reason: 'Request must be positive.' };
+  if (l.lot.available < s.requested) {
+    const gap = s.requested - l.lot.available;
+    return {
+      kind: 'answer',
+      value: { confirmable: l.lot.available, gap: gap, lot_revision: l.lot.revision },
+      reason: 'Lot quantity below request.',
+    };
+  }
+  if (s.free < s.requested) {
+    const gap = s.requested - s.free;
+    return {
+      kind: 'answer',
+      value: { confirmable: s.free, gap: gap, lot_revision: l.lot.revision },
+      reason: 'Free allocation below request.',
+    };
+  }
+  return { kind: 'propose', intent: 'stage_shipment', params: { qty: s.requested }, reason: 'Stage shipment.' };
+};`;
+
+    const validLot = (available = 20, quarantined = false, revision = 'lot-r1', id = 100) => ({
+      id,
+      revision,
+      available,
+      quarantined,
+    });
+    const validReview = (approved = true, valid_until_us = 1_000, revision = 'rev-r1', id = 101) => ({
+      id,
+      revision,
+      approved,
+      valid_until_us,
+    });
+    const baseSubject = (free = 10, reserved = 2, requested = 4, counted = true) => ({
+      free,
+      reserved,
+      requested,
+      counted,
+    });
+
+    const cases: LinkedCase[] = [
+      // Valid required lot + valid nullable review -> propose stage_shipment conserving free + reserved
+      {
+        nowUs: 500,
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(20, false), review: validReview(true, 1_000) },
+        expect: {
+          kind: 'propose',
+          intent: 'stage_shipment',
+          params: { qty: 4 },
+          changes: { free: 6, reserved: 6 },
+          reason: 'Stage shipment.',
+        },
+      },
+      // Nullable review === null -> short-circuits safely and returns structured need
+      {
+        nowUs: 500,
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(20, false), review: null },
+        expect: {
+          kind: 'need',
+          code: 'quality_review',
+          missing: ['review.approved', 'review.valid_until_us'],
+          suppliedBy: 'quality_desk',
+          reason: 'Valid quality review required.',
+        },
+      },
+      // Review present but unapproved -> structured need
+      {
+        nowUs: 500,
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(20, false), review: validReview(false, 1_000) },
+        expect: {
+          kind: 'need',
+          code: 'quality_review',
+          missing: ['review.approved', 'review.valid_until_us'],
+          suppliedBy: 'quality_desk',
+          reason: 'Valid quality review required.',
+        },
+      },
+      // Review expired by 1 microsecond -> structured need; exact boundary valid_until_us === nowUs succeeds
+      {
+        nowUs: 1_001,
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(20, false), review: validReview(true, 1_000) },
+        expect: {
+          kind: 'need',
+          code: 'quality_review',
+          missing: ['review.approved', 'review.valid_until_us'],
+          suppliedBy: 'quality_desk',
+          reason: 'Valid quality review required.',
+        },
+      },
+      {
+        nowUs: 1_000,
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(20, false), review: validReview(true, 1_000) },
+        expect: {
+          kind: 'propose',
+          intent: 'stage_shipment',
+          params: { qty: 4 },
+          changes: { free: 6, reserved: 6 },
+          reason: 'Stage shipment.',
+        },
+      },
+      // Quarantined lot -> deny
+      {
+        nowUs: 500,
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(20, true), review: validReview(true, 1_000) },
+        expect: {
+          kind: 'deny',
+          code: 'lot_quarantined',
+          reason: 'Lot is under quarantine.',
+        },
+      },
+      // Linked lot available below request -> gap-aware answer carrying linked lot revision
+      {
+        nowUs: 500,
+        subject: baseSubject(10, 2, 7, true),
+        links: { lot: validLot(5, false, 'lot-r9'), review: validReview(true, 1_000) },
+        expect: {
+          kind: 'answer',
+          value: { confirmable: 5, gap: 2, lot_revision: 'lot-r9' },
+          reason: 'Lot quantity below request.',
+        },
+      },
+      // Missing required link (lot: null) -> exact preview() refusal need / missing_reference (no need metadata)
+      {
+        nowUs: 500,
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: null, review: validReview(true, 1_000) },
+        expect: {
+          kind: 'need',
+          code: 'missing_reference',
+          reason: 'missing_reference',
+        },
+      },
+      // Invalid link IDs, empty/whitespace link revisions and unsafe link integers -> deny / invalid_reference_shape
+      {
+        nowUs: 500,
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(20, false, 'lot-r1', 0), review: validReview(true, 1_000) },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      {
+        nowUs: 500,
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(20, false, 'lot-r1', -3), review: validReview(true, 1_000) },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      {
+        nowUs: 500,
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(20, false, '   ', 100), review: validReview(true, 1_000) },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      {
+        nowUs: 500,
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(2 ** 53, false, 'lot-r1', 100), review: validReview(true, 1_000) },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      {
+        nowUs: 500,
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(20, false, 'lot-r1', 100), review: validReview(true, 1_000, '', 101) },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      {
+        nowUs: 500,
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(20, false, 'lot-r1', 100), review: validReview(true, 2 ** 53, 'rev-r1', 101) },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      // Conservation / nonNegative subject invariant still enforced while reading link thresholds
+      {
+        nowUs: 500,
+        subject: baseSubject(10, -5, 4, true),
+        links: { lot: validLot(20, false), review: validReview(true, 1_000) },
+        expect: { kind: 'deny', code: 'invariant_violated', reason: 'invariant_violated' },
+      },
+    ];
+
+    // Combinatorial sweep across subject & linked-object states (2 * 3 * 3 * 3 * 4 = 216 combinations)
+    for (const counted of [false, true]) {
+      for (const free of [0, 3, 10]) {
+        for (const requested of [0, 4, 8]) {
+          for (const lotAvail of [2, 6, 20]) {
+            for (const reviewState of [
+              null,
+              validReview(false, 1_000),
+              validReview(true, 400),
+              validReview(true, 1_000),
+            ]) {
+              cases.push({
+                nowUs: 500,
+                subject: baseSubject(free, 2, requested, counted),
+                links: { lot: validLot(lotAvail, false), review: reviewState },
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const trajectories: LinkedTrajectoryCase[] = [
+      // Multi-step trajectory where review expires between step 1 (t=200) and step 2 (t=300), preserving Links untouched
+      {
+        clocksUs: [100, 200, 300, 400],
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(20, false), review: validReview(true, 250) },
+        expectSteps: [
+          {
+            step: 0,
+            nowUs: 100,
+            hypothetical: false,
+            next: {
+              free: 6,
+              reserved: 6,
+              requested: 4,
+              counted: true,
+              links: { lot: validLot(20, false), review: validReview(true, 250) },
+            },
+            decision: {
+              kind: 'propose',
+              intent: 'stage_shipment',
+              params: { qty: 4 },
+              changes: { free: 6, reserved: 6 },
+              reason: 'Stage shipment.',
+            },
+          },
+          {
+            step: 1,
+            nowUs: 200,
+            hypothetical: true,
+            next: {
+              free: 2,
+              reserved: 10,
+              requested: 4,
+              counted: true,
+              links: { lot: validLot(20, false), review: validReview(true, 250) },
+            },
+            decision: {
+              kind: 'propose',
+              intent: 'stage_shipment',
+              params: { qty: 4 },
+              changes: { free: 2, reserved: 10 },
+              reason: 'Stage shipment.',
+            },
+          },
+          {
+            step: 2,
+            nowUs: 300,
+            hypothetical: true,
+            next: {
+              free: 2,
+              reserved: 10,
+              requested: 4,
+              counted: true,
+              links: { lot: validLot(20, false), review: validReview(true, 250) },
+            },
+            decision: {
+              kind: 'need',
+              code: 'quality_review',
+              missing: ['review.approved', 'review.valid_until_us'],
+              suppliedBy: 'quality_desk',
+              reason: 'Valid quality review required.',
+            },
+          },
+        ],
+      },
+      // Multi-step trajectory halting on step 2 partial subject free stock while lot remains unchanged at 20
+      {
+        clocksUs: [100, 200, 300],
+        subject: baseSubject(10, 2, 4, true),
+        links: { lot: validLot(20, false, 'lot-r5'), review: validReview(true, 1_000) },
+        expectSteps: [
+          {
+            step: 0,
+            nowUs: 100,
+            hypothetical: false,
+            next: {
+              free: 6,
+              reserved: 6,
+              requested: 4,
+              counted: true,
+              links: { lot: validLot(20, false, 'lot-r5'), review: validReview(true, 1_000) },
+            },
+            decision: {
+              kind: 'propose',
+              intent: 'stage_shipment',
+              params: { qty: 4 },
+              changes: { free: 6, reserved: 6 },
+              reason: 'Stage shipment.',
+            },
+          },
+          {
+            step: 1,
+            nowUs: 200,
+            hypothetical: true,
+            next: {
+              free: 2,
+              reserved: 10,
+              requested: 4,
+              counted: true,
+              links: { lot: validLot(20, false, 'lot-r5'), review: validReview(true, 1_000) },
+            },
+            decision: {
+              kind: 'propose',
+              intent: 'stage_shipment',
+              params: { qty: 4 },
+              changes: { free: 2, reserved: 10 },
+              reason: 'Stage shipment.',
+            },
+          },
+          {
+            step: 2,
+            nowUs: 300,
+            hypothetical: true,
+            next: {
+              free: 2,
+              reserved: 10,
+              requested: 4,
+              counted: true,
+              links: { lot: validLot(20, false, 'lot-r5'), review: validReview(true, 1_000) },
+            },
+            decision: {
+              kind: 'answer',
+              value: { confirmable: 2, gap: 2, lot_revision: 'lot-r5' },
+              reason: 'Free allocation below request.',
+            },
+          },
+        ],
+      },
+    ];
+
+    const defaultLinks = { lot: validLot(20, false), review: validReview(true, 1_000) };
+    const reconcileCases: ReconcileCase[] = [
+      // Exact match
+      {
+        predicted: baseSubject(6, 6, 4, true),
+        observed: baseSubject(6, 6, 4, true),
+        links: defaultLinks,
+        expect: { matched: true, drifts: [] },
+      },
+      // Multi-field integer + boolean drifts with signed positive and negative deltas
+      {
+        predicted: baseSubject(6, 6, 4, true),
+        observed: baseSubject(8, 4, 4, false),
+        links: defaultLinks,
+        expect: {
+          matched: false,
+          drifts: [
+            { field: 'free', predicted: 6, observed: 8, delta: 2 },
+            { field: 'reserved', predicted: 6, observed: 4, delta: -2 },
+            { field: 'counted', predicted: true, observed: false },
+          ],
+        },
+      },
+      // Exact MAX_SAFE_INTEGER delta vs overflowing delta (> MAX_SAFE_INTEGER omits delta)
+      {
+        predicted: baseSubject(0, max, 4, true),
+        observed: baseSubject(max, 0, 4, true),
+        links: defaultLinks,
+        expect: {
+          matched: false,
+          drifts: [
+            { field: 'free', predicted: 0, observed: max, delta: max },
+            { field: 'reserved', predicted: max, observed: 0, delta: -max },
+          ],
+        },
+      },
+      {
+        predicted: baseSubject(-max, max, 4, true),
+        observed: baseSubject(max, -max, 4, true),
+        links: defaultLinks,
+        expect: {
+          matched: false,
+          drifts: [
+            { field: 'free', predicted: -max, observed: max },
+            { field: 'reserved', predicted: max, observed: -max },
+          ],
+        },
+      },
+    ];
+
+    await compareLinkedAndReconcile(
+      shipmentModel,
+      releaseRule,
+      'release',
+      cases,
+      trajectories,
+      reconcileCases,
+    );
+
+    // Also verify the sibling flat decision on the same multi-decision model compiles and reconciles identically!
+    const stockCheckRule = `export const stock_check = ({ subject: s }, nowUs: number) => {
+  const total = s.free + s.reserved;
+  return { kind: 'answer', value: { total: total }, reason: 'Counted.' };
+};`;
+    await compareLinkedAndReconcile(
+      shipmentModel,
+      stockCheckRule,
+      'stock_check',
+      [{ nowUs: 100, subject: { free: 6, reserved: 6, counted: true }, links: {}, expect: { kind: 'answer', value: { total: 12 }, reason: 'Counted.' } }],
+      [],
+      [
+        {
+          predicted: { free: 6, reserved: 6, counted: true },
+          observed: { free: 5, reserved: 7, counted: false },
+          expect: {
+            matched: false,
+            drifts: [
+              { field: 'free', predicted: 6, observed: 5, delta: -1 },
+              { field: 'reserved', predicted: 6, observed: 7, delta: 1 },
+              { field: 'counted', predicted: true, observed: false },
+            ],
+          },
+        },
+      ],
+    );
+
+    // Same-type multiple via edges: consistent same-ID evidence succeeds; conflicting revision or field refuses identically.
+    const dualLotModel = {
+      namespace: 'shipment',
+      version: 1,
+      objects: {
+        lot: { available: { type: 'int' } },
+        pick: { primary_lot: { ref: 'lot' }, backup_lot: { ref: 'lot', nullable: true }, qty: { type: 'int' } },
+      },
+      decisions: {
+        verify_pick: {
+          on: 'pick',
+          via: ['primary_lot', 'backup_lot'],
+          answer: { combined: { type: 'int' } },
+        },
+      },
+    } as const satisfies Model;
+    const verifyPickRule = `export const verify_pick = ({ subject: s, links: l }, nowUs: number) => {
+  if (l.backup_lot === null) {
+    return { kind: 'answer', value: { combined: l.primary_lot.available }, reason: 'Primary only.' };
+  }
+  const combined = l.primary_lot.available + l.backup_lot.available;
+  return { kind: 'answer', value: { combined: combined }, reason: 'Combined lots.' };
+};`;
+    await compareLinkedAndReconcile(
+      dualLotModel,
+      verifyPickRule,
+      'verify_pick',
+      [
+        {
+          nowUs: 100,
+          subject: { qty: 5 },
+          links: {
+            primary_lot: { id: 9, revision: 'r1', available: 12 },
+            backup_lot: { id: 9, revision: 'r1', available: 12 },
+          },
+          expect: { kind: 'answer', value: { combined: 24 }, reason: 'Combined lots.' },
+        },
+        {
+          nowUs: 100,
+          subject: { qty: 5 },
+          links: {
+            primary_lot: { id: 9, revision: 'r1', available: 12 },
+            backup_lot: { id: 9, revision: 'r2', available: 12 },
+          },
+          expect: { kind: 'need', code: 'conflicting_evidence', reason: 'conflicting_evidence' },
+        },
+        {
+          nowUs: 100,
+          subject: { qty: 5 },
+          links: {
+            primary_lot: { id: 9, revision: 'r1', available: 12 },
+            backup_lot: { id: 9, revision: 'r1', available: 15 },
+          },
+          expect: { kind: 'need', code: 'conflicting_evidence', reason: 'conflicting_evidence' },
+        },
+        {
+          nowUs: 100,
+          subject: { qty: 5 },
+          links: {
+            primary_lot: { id: 9, revision: 'r1', available: 12 },
+            backup_lot: null,
+          },
+          expect: { kind: 'answer', value: { combined: 12 }, reason: 'Primary only.' },
+        },
+      ],
+      [],
+      [],
+    );
   },
 );

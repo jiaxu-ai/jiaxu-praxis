@@ -88,7 +88,7 @@ test('a parameterless proposal survives JSON encoding and embedded BOM stays esc
   assert.match(go, /Cycle\\ufeffreview/i);
 });
 
-test('Go accepts only a single flat task with unambiguous typed fields', () => {
+test('Go validates projected typed fields and supports shared objects, select and decisionKey', () => {
   for (const extra of [
     { tag: { type: 'text' } },
     { count: { type: 'int', nullable: true } },
@@ -98,14 +98,37 @@ test('Go accepts only a single flat task with unambiguous typed fields', () => {
     const objects = { machine: { ...machine, ...extra } };
     assert.throws(() => compileGo(declare({ ...model, objects }), policy), /input/);
   }
-  for (const change of [
-    { shared: ['machine'] },
-    { objects: { machine, spindle: {} } },
-    { decisions: { review, another: review } },
-    { decisions: { review: { ...review, select: { machine: ['cycles'] } } } },
-  ]) {
-    assert.throws(() => compileGo(declare({ ...model, ...change }), policy), /flat/);
-  }
+  // Multiple decisions require an explicit decisionKey; with decisionKey each compiles cleanly.
+  const multiDecision = declare({ ...model, decisions: { review, another: review } });
+  assert.throws(() => compileGo(multiDecision, policy), /decisionKey/);
+  assert.equal(compileGo(multiDecision, policy, 'review').manifest.decision, 'review');
+  assert.throws(() => compileGo(multiDecision, policy, 'missing'), /missing decision/);
+
+  // Shared objects and sibling objects compile cleanly; select withholds unprojected text/ref fields.
+  assert.equal(compileGo(declare({ ...model, shared: ['machine'] }), policy).manifest.decision, 'review');
+  assert.equal(
+    compileGo(declare({ ...model, objects: { machine, spindle: {} } }), policy).manifest.decision,
+    'review',
+  );
+  assert.throws(
+    () =>
+      compileGo(
+        declare({ ...model, decisions: { review: { ...review, select: { machine: ['cycles'] } } } }),
+        policy,
+      ),
+    /unknown projection field/,
+  );
+  const withHiddenText = declare({
+    ...model,
+    objects: { machine: { ...machine, serial_tag: { type: 'text' } } },
+    decisions: {
+      review: {
+        ...review,
+        select: { machine: ['cycles', 'previous_cycles', 'observed_us', 'confirmed'] },
+      },
+    },
+  });
+  assert.equal(compileGo(withHiddenText, policy).manifest.decision, 'review');
 });
 
 test('Go rejects missing, extra, mistyped and undeclared result fields', () => {

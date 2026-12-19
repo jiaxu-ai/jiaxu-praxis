@@ -3,12 +3,36 @@
 import { createHash } from 'node:crypto';
 import { stripTypeScriptTypes } from 'node:module';
 import { parse, type AnyNode as Node } from 'acorn';
-import { effectiveInvariants, modelDigest, type Primitive } from '@jiaxu/modeling';
+import {
+  effectiveInvariants,
+  entityFields,
+  modelDigest,
+  type Definition,
+  type Primitive,
+} from '@jiaxu/modeling';
 import { readModel } from '@jiaxu/modeling/compiler';
 
 type Shape = Readonly<Record<string, Primitive>>;
 type Kind = 'int' | 'bool' | 'text' | 'null';
 type Term = { kind: Kind; go: string };
+type EvalKind = Kind | 'nullable_link';
+type EvalTerm = {
+  kind: EvalKind;
+  go: string;
+  edge?: string;
+  whenTrue: ReadonlySet<string>;
+  whenFalse: ReadonlySet<string>;
+};
+type LinkMeta = {
+  edge: string;
+  goName: string;
+  structName: string;
+  targetType: string;
+  nullable: boolean;
+  entityField?: string;
+  fields: Map<string, Term>;
+};
+
 const fail = (message: string): never => {
   throw Error('Unsupported Go target: ' + message);
 };
@@ -20,6 +44,10 @@ const name = (key: string) =>
     .join('');
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const identifier = (n: Node | undefined, id: string) => n?.type === 'Identifier' && n.name === id;
+const withItem = (set: ReadonlySet<string>, item: string): ReadonlySet<string> =>
+  set.has(item) ? set : new Set([...set, item]);
+const intersect = (a: ReadonlySet<string>, b: ReadonlySet<string>): ReadonlySet<string> =>
+  new Set([...a].filter((x) => b.has(x)));
 
 function fields(n: Node): Map<string, Node> {
   if (n.type !== 'ObjectExpression' && n.type !== 'ObjectPattern') throw Error('Expected an object literal');
@@ -55,32 +83,171 @@ function exact(input: Map<string, Node>, keys: string[]) {
   if (input.size !== keys.length || keys.some((k) => !input.has(k))) fail('incorrect return shape');
 }
 
-export function compileGo(source: string, rule: string) {
+export function compileGo(source: string, rule: string, decisionKey?: string) {
   const model = readModel(source);
-  const [key, d] = Object.entries(model.decisions)[0] ?? fail('missing decision');
-  if (
-    Object.keys(model.decisions).length !== 1 ||
-    Object.keys(model.objects).length !== 1 ||
-    d.via ||
-    d.select ||
-    model.shared
-  )
-    fail('expected one flat, pre-authorized task');
-  const inputs = model.objects[d.on]!;
+  let key: string;
+  let d: Definition;
+  if (decisionKey !== undefined) {
+    if (!Object.hasOwn(model.decisions, decisionKey)) fail('missing decision ' + decisionKey);
+    key = decisionKey;
+    d = model.decisions[decisionKey]!;
+  } else {
+    const entries = Object.entries(model.decisions);
+    if (entries.length !== 1) fail('expected one decision or explicit decisionKey');
+    [key, d] = entries[0]!;
+  }
+
+  const allSubjectFields = model.objects[d.on]!;
+  const subjectScopes = entityFields(allSubjectFields);
+  const via = d.via ?? [];
+  const viaSet = new Set(via);
+  const projectedSubjectKeys = d.select ? d.select[d.on]! : Object.keys(allSubjectFields);
+
   const types = new Map<string, Term>();
+  const subjectFieldsMeta: { key: string; goName: string; kind: 'int' | 'bool' }[] = [];
   const declarations: string[] = [];
-  const used = new Set<string>();
-  const integers: string[] = [];
-  for (const [k, f] of Object.entries(inputs)) {
-    if (!('type' in f) || f.nullable || (f.type !== 'int' && f.type !== 'bool') || used.has(name(k)))
+  const used = new Set<string>(via.length > 0 ? ['Links'] : []);
+  const subjectChecks: string[] = [];
+
+  for (const k of projectedSubjectKeys) {
+    if (viaSet.has(k)) continue;
+    const f = allSubjectFields[k]!;
+    const goName = name(k);
+    if (!('type' in f) || f.nullable || (f.type !== 'int' && f.type !== 'bool') || used.has(goName))
       throw Error('Expected unique non-null integer or boolean input: ' + k);
-    used.add(name(k));
-    const field = 's.' + name(k);
+    used.add(goName);
+    const field = 's.' + goName;
     // Integers are evaluated as IEEE 754 doubles, exactly as the TS rule evaluates them.
     types.set(k, { kind: f.type, go: f.type === 'int' ? 'float64(' + field + ')' : field });
-    declarations.push(name(k) + ' ' + (f.type === 'bool' ? 'bool' : 'int64') + ' `json:"' + k + '"`');
-    if (f.type === 'int') integers.push(field);
+    subjectFieldsMeta.push({ key: k, goName, kind: f.type });
+    declarations.push(goName + ' ' + (f.type === 'bool' ? 'bool' : 'int64') + ' `json:"' + k + '"`');
+    if (f.type === 'int') {
+      subjectChecks.push('!safeInt(' + field + ')');
+      if (subjectScopes.has(k)) subjectChecks.push(field + ' <= 0');
+    }
   }
+  if (via.length > 0) {
+    declarations.push('Links Links `json:"links"`');
+  }
+
+  const linksMeta = new Map<string, LinkMeta>();
+  const usedLinkNames = new Set<string>();
+  const linksStructFields: string[] = [];
+  const linkStructDecls: string[] = [];
+  const linkValidationStatements: string[] = [];
+  let usesNeedRefuse = false;
+
+  for (const edge of via) {
+    const refField = allSubjectFields[edge]!;
+    if (!('ref' in refField)) return fail('expected reference field ' + edge);
+    const targetType = refField.ref;
+    const nullable = Boolean(refField.nullable);
+    const edgeGo = name(edge);
+    if (usedLinkNames.has(edgeGo)) throw Error('Expected unique link input: ' + edge);
+    usedLinkNames.add(edgeGo);
+    const structName = edgeGo + 'Link';
+    const allTargetFields = model.objects[targetType]!;
+    const targetScopes = entityFields(allTargetFields);
+    const projectedTargetKeys = d.select ? d.select[targetType]! : Object.keys(allTargetFields);
+
+    const structFields: string[] = ['ID int64 `json:"id"`', 'Revision string `json:"revision"`'];
+    const usedTargetFields = new Set<string>(['ID', 'Revision']);
+    const accessPrefix = 's.Links.' + edgeGo;
+    const fieldTerms = new Map<string, Term>([
+      ['id', { kind: 'int', go: 'float64(' + accessPrefix + '.ID)' }],
+      ['revision', { kind: 'text', go: accessPrefix + '.Revision' }],
+    ]);
+    const linkChecks: string[] = [
+      '!safeInt(' + accessPrefix + '.ID)',
+      accessPrefix + '.ID <= 0',
+      '!validRevision(' + accessPrefix + '.Revision)',
+    ];
+
+    for (const tk of projectedTargetKeys) {
+      const tf = allTargetFields[tk]!;
+      const tGo = name(tk);
+      if (!('type' in tf) || tf.nullable || (tf.type !== 'int' && tf.type !== 'bool') || usedTargetFields.has(tGo))
+        throw Error('Expected unique non-null integer or boolean input: ' + targetType + '.' + tk);
+      usedTargetFields.add(tGo);
+      const access = accessPrefix + '.' + tGo;
+      fieldTerms.set(tk, { kind: tf.type, go: tf.type === 'int' ? 'float64(' + access + ')' : access });
+      structFields.push(tGo + ' ' + (tf.type === 'bool' ? 'bool' : 'int64') + ' `json:"' + tk + '"`');
+      if (tf.type === 'int') {
+        linkChecks.push('!safeInt(' + access + ')');
+        if (targetScopes.has(tk)) linkChecks.push(access + ' <= 0');
+      }
+    }
+
+    linksStructFields.push(edgeGo + ' *' + structName + ' `json:"' + edge + '"`');
+    linkStructDecls.push('type ' + structName + ' struct {', ...structFields, '}');
+
+    if (!nullable) {
+      usesNeedRefuse = true;
+      linkValidationStatements.push(
+        'if ' + accessPrefix + ' == nil { return needRefuse("missing_reference") }',
+      );
+      linkValidationStatements.push(
+        'if ' + linkChecks.join(' || ') + ' { return refuse("invalid_reference_shape") }',
+      );
+    } else {
+      linkValidationStatements.push(
+        'if ' +
+          accessPrefix +
+          ' != nil && (' +
+          linkChecks.join(' || ') +
+          ') { return refuse("invalid_reference_shape") }',
+      );
+    }
+
+    const isSharedTarget = model.shared?.includes(targetType) === true;
+    for (const prior of linksMeta.values()) {
+      if (prior.targetType !== targetType) continue;
+      let scopeCond = '';
+      if (!isSharedTarget) {
+        if (!prior.entityField && !refField.entityField) {
+          scopeCond = '';
+        } else if (prior.entityField && refField.entityField) {
+          if (prior.entityField !== refField.entityField) {
+            scopeCond = ' && s.' + name(prior.entityField) + ' == s.' + name(refField.entityField);
+          }
+        } else {
+          continue;
+        }
+      }
+      usesNeedRefuse = true;
+      const priorAccess = 's.Links.' + prior.goName;
+      const priorCheck = prior.nullable ? priorAccess + ' != nil && ' : '';
+      const currCheck = nullable ? accessPrefix + ' != nil && ' : '';
+      linkValidationStatements.push(
+        'if ' +
+          priorCheck +
+          currCheck +
+          priorAccess +
+          '.ID == ' +
+          accessPrefix +
+          '.ID' +
+          scopeCond +
+          ' && ' +
+          prior.structName +
+          '(*' +
+          accessPrefix +
+          ') != *' +
+          priorAccess +
+          ' { return needRefuse("conflicting_evidence") }',
+      );
+    }
+
+    linksMeta.set(edge, {
+      edge,
+      goName: edgeGo,
+      structName,
+      targetType,
+      nullable,
+      ...(refField.entityField ? { entityField: refField.entityField } : {}),
+      fields: fieldTerms,
+    });
+  }
+
   const body = parse(stripTypeScriptTypes(rule), { ecmaVersion: 'latest', sourceType: 'module' }).body.filter(
     (n) => n.type !== 'EmptyStatement',
   );
@@ -104,68 +271,158 @@ export function compileGo(source: string, rule: string) {
     fn.params[0]?.type !== 'ObjectPattern' ||
     !identifier(fn.params[1], 'nowUs')
   )
-    throw Error('Expected named decision with ({ subject: s }, nowUs)');
+    throw Error('Expected named decision with ({ subject: s, links?: l }, nowUs)');
   const arg = fields(fn.params[0]);
-  if (arg.size !== 1 || !identifier(arg.get('subject'), 's')) fail('subject binding');
+  if (!identifier(arg.get('subject'), 's')) fail('subject binding');
+  const hasLinks = arg.has('links');
+  if (hasLinks && !identifier(arg.get('links'), 'l')) fail('links binding');
+  if (arg.size !== (hasLinks ? 2 : 1)) fail('parameter binding');
+
   const invariants = effectiveInvariants(model, d);
   const locals = new Map<string, Term>([['nowUs', { kind: 'int', go: 'float64(nowUs)' }]]);
+  const initialNonNull: ReadonlySet<string> = new Set(
+    [...linksMeta.values()].filter((m) => !m.nullable).map((m) => m.edge),
+  );
   // Integer locals may leave the safe range. TS then fails the output check, so Go does too.
   const computed = new Set<string>();
-  function expr(n: Node, arithmetic = false, scope = locals): Term {
+
+  function expr(
+    n: Node,
+    arithmetic = false,
+    scope = locals,
+    nonNull: ReadonlySet<string> = initialNonNull,
+  ): EvalTerm {
+    const plain = (t: Term): EvalTerm => ({ ...t, whenTrue: nonNull, whenFalse: nonNull });
     switch (n.type) {
       case 'Literal':
-        if (n.value === null) return { kind: 'null', go: 'nil' };
+        if (n.value === null) return plain({ kind: 'null', go: 'nil' });
         if (typeof n.value === 'string') {
           if (/[\uD800-\uDFFF\0]/u.test(n.value)) throw Error('Invalid literal text');
-          return { kind: 'text', go: quote(n.value) };
+          return plain({ kind: 'text', go: quote(n.value) });
         }
-        if (typeof n.value === 'boolean') return { kind: 'bool', go: String(n.value) };
+        if (typeof n.value === 'boolean') return plain({ kind: 'bool', go: String(n.value) });
         if (
           typeof n.value === 'number' &&
           Number.isSafeInteger(n.value) &&
           /^(0|[1-9][0-9]*)$/.test(n.raw ?? '')
         )
-          return { kind: 'int', go: 'float64(' + n.value + ')' };
+          return plain({ kind: 'int', go: 'float64(' + n.value + ')' });
         return fail('numeric literal');
       case 'MemberExpression':
-        if (!n.computed && !n.optional && identifier(n.object, 's') && n.property.type === 'Identifier')
-          return types.get(n.property.name) ?? fail('unknown projection field');
+        if (!n.computed && !n.optional && n.property.type === 'Identifier') {
+          if (identifier(n.object, 's')) {
+            return plain(types.get(n.property.name) ?? fail('unknown projection field'));
+          }
+          if (hasLinks && identifier(n.object, 'l')) {
+            const edge = n.property.name;
+            const meta = linksMeta.get(edge) ?? fail('unknown link ' + edge);
+            if (!meta.nullable) fail('non-nullable link ' + edge + ' must be accessed via a field');
+            return {
+              kind: 'nullable_link',
+              go: 's.Links.' + meta.goName,
+              edge,
+              whenTrue: nonNull,
+              whenFalse: nonNull,
+            };
+          }
+          if (
+            n.object.type === 'MemberExpression' &&
+            !n.object.computed &&
+            !n.object.optional &&
+            hasLinks &&
+            identifier(n.object.object, 'l') &&
+            n.object.property.type === 'Identifier'
+          ) {
+            const edge = n.object.property.name;
+            const meta = linksMeta.get(edge) ?? fail('unknown link ' + edge);
+            if (!nonNull.has(edge)) fail('nullable link ' + edge + ' must be checked for null before access');
+            const fieldTerm = meta.fields.get(n.property.name) ?? fail('unknown link field ' + edge + '.' + n.property.name);
+            return plain(fieldTerm);
+          }
+        }
         return fail('property access');
       case 'Identifier':
-        return scope.get(n.name) ?? fail('free variable');
+        return plain(scope.get(n.name) ?? fail('free variable'));
       case 'UnaryExpression': {
-        const a = expr(n.argument, false, scope);
+        const a = expr(n.argument, false, scope, nonNull);
         if (n.operator !== '!' || a.kind !== 'bool') fail('negation');
-        return { kind: 'bool', go: '!(' + a.go + ')' };
+        return { kind: 'bool', go: '!(' + a.go + ')', whenTrue: a.whenFalse, whenFalse: a.whenTrue };
       }
-      case 'BinaryExpression':
       case 'LogicalExpression': {
-        const a = expr(n.left, false, scope),
-          b = expr(n.right, false, scope),
+        const op = n.operator;
+        if (op === '&&') {
+          const a = expr(n.left, false, scope, nonNull);
+          if (a.kind !== 'bool') fail('operand mismatch');
+          const b = expr(n.right, false, scope, a.whenTrue);
+          if (b.kind !== 'bool') fail('operand mismatch');
+          return {
+            kind: 'bool',
+            go: '(' + a.go + ' && ' + b.go + ')',
+            whenTrue: b.whenTrue,
+            whenFalse: intersect(a.whenFalse, b.whenFalse),
+          };
+        }
+        if (op === '||') {
+          const a = expr(n.left, false, scope, nonNull);
+          if (a.kind !== 'bool') fail('operand mismatch');
+          const b = expr(n.right, false, scope, a.whenFalse);
+          if (b.kind !== 'bool') fail('operand mismatch');
+          return {
+            kind: 'bool',
+            go: '(' + a.go + ' || ' + b.go + ')',
+            whenTrue: intersect(a.whenTrue, b.whenTrue),
+            whenFalse: b.whenFalse,
+          };
+        }
+        return fail('operator ' + op);
+      }
+      case 'BinaryExpression': {
+        const a = expr(n.left, false, scope, nonNull),
+          b = expr(n.right, false, scope, nonNull),
           op = n.operator;
-        if (a.kind !== b.kind) fail('operand mismatch');
+        if ((a.kind === 'nullable_link' && b.kind === 'null') || (a.kind === 'null' && b.kind === 'nullable_link')) {
+          if (op !== '===' && op !== '!==') fail('operator ' + op);
+          const linkTerm = a.kind === 'nullable_link' ? a : b;
+          const edge = linkTerm.edge!;
+          const isNullCheck = op === '===';
+          return {
+            kind: 'bool',
+            go: '(' + linkTerm.go + (isNullCheck ? ' == nil' : ' != nil') + ')',
+            whenTrue: isNullCheck ? nonNull : withItem(nonNull, edge),
+            whenFalse: isNullCheck ? withItem(nonNull, edge) : nonNull,
+          };
+        }
+        if (a.kind !== b.kind || a.kind === 'nullable_link') fail('operand mismatch');
         const code = '(' + a.go + ' ' + (op === '===' ? '==' : op === '!==' ? '!=' : op) + ' ' + b.go + ')';
-        if (a.kind === 'int' && arithmetic && (op === '+' || op === '-')) return { kind: 'int', go: code };
+        if (a.kind === 'int' && arithmetic && (op === '+' || op === '-')) return plain({ kind: 'int', go: code });
         if (
           (a.kind === 'int' && ['<', '<=', '>', '>=', '===', '!=='].includes(op)) ||
-          (a.kind === 'bool' && ['&&', '||', '===', '!=='].includes(op))
+          (a.kind === 'bool' && ['===', '!=='].includes(op))
         )
-          return { kind: 'bool', go: code };
+          return plain({ kind: 'bool', go: code });
         return fail('operator ' + op + ' (bind arithmetic to a const)');
       }
       default:
         return fail(n.type);
     }
   }
+
   // Translate one declared payload. Integer values leave as int64 after the same safe-integer
   // check the TS output validator applies.
-  function payload(shape: Shape, n: Node, params: boolean, checks: Set<string>, scope: Map<string, Term>) {
+  function payload(
+    shape: Shape,
+    n: Node,
+    params: boolean,
+    checks: Set<string>,
+    scope: Map<string, Term>,
+    nonNull: ReadonlySet<string>,
+  ) {
     const values = fields(n);
     exact(values, Object.keys(shape));
     const floats = new Map<string, string>();
     const entries = new Map(
       Object.entries(shape).map(([k, f]) => {
-        const val = expr(values.get(k)!, false, scope);
+        const val = expr(values.get(k)!, false, scope, nonNull);
         if ((val.kind !== f.type && !(f.nullable && val.kind === 'null')) || (params && f.type === 'text'))
           fail('output field ' + k);
         if (val.kind !== 'int') return [k, val.go];
@@ -178,7 +435,8 @@ export function compileGo(source: string, rule: string) {
   }
   const literal = (entries: Iterable<[string, string]>) =>
     'map[string]any{' + [...entries].map(([k, v]) => quote(k) + ': ' + v).join(', ') + '}';
-  function result(n: Node, scope = locals) {
+
+  function result(n: Node, scope = locals, nonNull: ReadonlySet<string> = initialNonNull) {
     if (n.type !== 'ReturnStatement' || !n.argument) throw Error('Expected direct return');
     const v = fields(n.argument),
       kind = text(v.get('kind')),
@@ -196,6 +454,7 @@ export function compileGo(source: string, rule: string) {
         true,
         checks,
         scope,
+        nonNull,
       );
       output = 'Intent:' + quote(intent) + ', Params:' + literal(params);
       const transition = d.transitions?.[intent];
@@ -248,7 +507,7 @@ export function compileGo(source: string, rule: string) {
       }
     } else if (kind === 'answer' && d.answer) {
       exact(v, ['kind', 'value', 'reason']);
-      output = 'Value:' + literal(payload(d.answer, v.get('value')!, false, checks, scope).entries);
+      output = 'Value:' + literal(payload(d.answer, v.get('value')!, false, checks, scope, nonNull).entries);
     } else {
       exact(v, ['kind', 'code', 'reason']);
       const code = text(v.get('code'));
@@ -278,39 +537,53 @@ export function compileGo(source: string, rule: string) {
     return lines.join('\n');
   }
 
-  function compileConst(n: Node, tag: string, scope: Map<string, Term>) {
+  function compileConst(n: Node, tag: string, scope: Map<string, Term>, nonNull: ReadonlySet<string>) {
     if (n.type !== 'VariableDeclaration' || n.kind !== 'const' || n.declarations.length !== 1)
       return fail('expected guard, constant or final return');
     const v = n.declarations[0]!;
-    if (v.id.type !== 'Identifier' || !v.init || scope.has(v.id.name) || v.id.name === 's')
+    if (
+      v.id.type !== 'Identifier' ||
+      !v.init ||
+      scope.has(v.id.name) ||
+      v.id.name === 's' ||
+      (hasLinks && v.id.name === 'l')
+    )
       throw Error('Expected fresh const');
-    const value = expr(v.init, true, scope);
+    const value = expr(v.init, true, scope, nonNull);
     const go = 'v' + tag;
-    if (value.kind !== 'int') fail('integer locals only');
+    if (value.kind !== 'int') return fail('integer locals only');
     scope.set(v.id.name, { kind: value.kind, go });
     computed.add(go);
     return go + ' := ' + value.go;
   }
 
-  function compileBlock(nodes: Node[], prefix: string, scope: Map<string, Term>): string[] {
+  function compileBlock(
+    nodes: Node[],
+    prefix: string,
+    scope: Map<string, Term>,
+    startNonNull: ReadonlySet<string>,
+  ): string[] {
     const steps = nodes.filter((n) => n.type !== 'EmptyStatement');
     if (steps.at(-1)?.type !== 'ReturnStatement') fail('missing final return');
     const out: string[] = [];
+    let nonNull = startNonNull;
     for (const [i, n] of steps.entries()) {
       const tag = prefix + i;
       if (n.type === 'VariableDeclaration' && n.kind === 'const' && n.declarations.length === 1) {
-        out.push(compileConst(n, tag, scope));
+        out.push(compileConst(n, tag, scope, nonNull));
       } else if (n.type === 'IfStatement' && !n.alternate) {
-        const cond = expr(n.test, false, scope);
+        const cond = expr(n.test, false, scope, nonNull);
         if (cond.kind !== 'bool') fail('boolean guard');
         if (n.consequent.type === 'BlockStatement') {
-          const branchLines = compileBlock(n.consequent.body, tag + '_', new Map(scope));
+          const branchLines = compileBlock(n.consequent.body, tag + '_', new Map(scope), cond.whenTrue);
           out.push('if ' + cond.go + ' {\n' + branchLines.join('\n') + '\n}');
         } else {
-          out.push('if ' + cond.go + ' { ' + result(n.consequent, scope) + ' }');
+          out.push('if ' + cond.go + ' { ' + result(n.consequent, scope, cond.whenTrue) + ' }');
         }
+        // Every consequent returns, so falling through proves the condition was false.
+        nonNull = cond.whenFalse;
       } else if (i === steps.length - 1) {
-        out.push(result(n, scope));
+        out.push(result(n, scope, nonNull));
       } else {
         fail('expected guard, constant or final return');
       }
@@ -320,13 +593,19 @@ export function compileGo(source: string, rule: string) {
 
   // The same refusals preview() gives before it calls the rule.
   const statements = ['if !safeInt(nowUs) { return refuse("not_authorized") }'];
-  if (integers.length)
-    statements.push(
-      'if ' + integers.map((v) => '!safeInt(' + v + ')').join(' || ') + ' { return refuse("invalid_subject_shape") }',
-    );
-  statements.push(...compileBlock(fn.body.body, '', locals));
+  if (subjectChecks.length)
+    statements.push('if ' + subjectChecks.join(' || ') + ' { return refuse("invalid_subject_shape") }');
+  statements.push(...linkValidationStatements);
+  statements.push(...compileBlock(fn.body.body, '', locals, initialNonNull));
+
   // Compile the model's assignments once. Each call starts with a value copy
   // and can only apply changes returned by its own invocation of Decide.
+  const cloneLinks = [...linksMeta.values()].flatMap((m) => [
+    'if s.Links.' + m.goName + ' != nil {',
+    'cp_' + m.edge + ' := *s.Links.' + m.goName,
+    's.Links.' + m.goName + ' = &cp_' + m.edge,
+    '}',
+  ]);
   const stepsForIntent = Object.entries(d.transitions ?? {}).flatMap(([intent, patch]) => [
     'case ' + quote(intent) + ':',
     ...Object.keys(patch).map((field) => {
@@ -335,10 +614,37 @@ export function compileGo(source: string, rule: string) {
     }),
   ]);
   const hasConserve = Boolean(invariants?.conserve?.length && Object.keys(d.transitions ?? {}).length);
+  const hasSubjectInt = subjectFieldsMeta.some((f) => f.kind === 'int');
+  const reconcileLines =
+    subjectFieldsMeta.length === 0
+      ? ['return Reconciliation{Matched: true}']
+      : [
+          'var drifts []FieldDrift',
+          ...subjectFieldsMeta.flatMap((f) => {
+            const p = 'predicted.' + f.goName;
+            const o = 'observed.' + f.goName;
+            const deltaPart = f.kind === 'int' ? ', Delta: intDelta(' + p + ', ' + o + ')' : '';
+            return [
+              'if ' + p + ' != ' + o + ' {',
+              'drifts = append(drifts, FieldDrift{Field: ' +
+                quote(f.key) +
+                ', Predicted: ' +
+                p +
+                ', Observed: ' +
+                o +
+                deltaPart +
+                '})',
+              '}',
+            ];
+          }),
+          'return Reconciliation{Matched: len(drifts) == 0, Drifts: drifts}',
+        ];
+
   const program = [
     'type Input struct {',
     ...declarations,
     '}',
+    ...(via.length > 0 ? ['type Links struct {', ...linksStructFields, '}', ...linkStructDecls] : []),
     'type Decision struct {',
     'Kind string `json:"kind"`',
     'Reason string `json:"reason"`',
@@ -358,6 +664,16 @@ export function compileGo(source: string, rule: string) {
     'Hypothetical bool `json:"hypothetical"`',
     'Next Input `json:"next"`',
     'Decision Decision `json:"decision"`',
+    '}',
+    'type FieldDrift struct {',
+    'Field string `json:"field"`',
+    'Predicted any `json:"predicted"`',
+    'Observed any `json:"observed"`',
+    'Delta *int64 `json:"delta,omitempty"`',
+    '}',
+    'type Reconciliation struct {',
+    'Matched bool `json:"matched"`',
+    'Drifts []FieldDrift `json:"drifts,omitempty"`',
     '}',
     ...(hasConserve
       ? [
@@ -379,6 +695,43 @@ export function compileGo(source: string, rule: string) {
     'func safeInt(x int64) bool { return x >= -9007199254740991 && x <= 9007199254740991 }',
     'func safe(x float64) bool { return x >= -9007199254740991 && x <= 9007199254740991 && float64(int64(x)) == x }',
     'func refuse(code string) Decision { return Decision{Kind: "deny", Code: code, Reason: code} }',
+    ...(usesNeedRefuse
+      ? ['func needRefuse(code string) Decision { return Decision{Kind: "need", Code: code, Reason: code} }']
+      : []),
+    ...(via.length > 0
+      ? [
+          'func validRevision(s string) bool {',
+          'nonSpace := false',
+          'for _, r := range s {',
+          'if r == 0 {',
+          'return false',
+          '}',
+          'switch r {',
+          "case ' ', '\\t', '\\n', '\\r', '\\v', '\\f', '\\u00a0', '\\u1680', '\\u2028', '\\u2029', '\\u202f', '\\u205f', '\\u3000', '\\ufeff':",
+          'default:',
+          "if r < '\\u2000' || r > '\\u200a' {",
+          'nonSpace = true',
+          '}',
+          '}',
+          '}',
+          'return nonSpace',
+          '}',
+        ]
+      : []),
+    ...(hasSubjectInt
+      ? [
+          'func intDelta(predicted, observed int64) *int64 {',
+          'if !safeInt(predicted) || !safeInt(observed) {',
+          'return nil',
+          '}',
+          'd := observed - predicted',
+          'if !safeInt(d) {',
+          'return nil',
+          '}',
+          'return &d',
+          '}',
+        ]
+      : []),
     '// Decide evaluates additions, subtractions and comparisons as IEEE 754 doubles, step by step,',
     '// exactly as JavaScript evaluates the TS rule, so both give the same decision for every input.',
     'func Decide(s Input, nowUs int64) Decision {',
@@ -386,6 +739,7 @@ export function compileGo(source: string, rule: string) {
     '}',
     '// Step previews one isolated transition. Retain the baseline to compare alternative paths.',
     'func Step(s Input, nowUs int64) (Input, Decision) {',
+    ...cloneLinks,
     'decision := Decide(s, nowUs)',
     ...(stepsForIntent.length
       ? ['if decision.Kind == "propose" {', 'switch decision.Intent {', ...stepsForIntent, '}', '}']
@@ -404,6 +758,10 @@ export function compileGo(source: string, rule: string) {
     '}',
     '}',
     'return steps',
+    '}',
+    '// Reconcile compares a predicted subject state against an authoritative observed post-state.',
+    'func Reconcile(predicted, observed Input) Reconciliation {',
+    ...reconcileLines,
     '}',
     '',
   ].join('\n');

@@ -14,6 +14,16 @@ export type {
   Scope,
   Transition,
 } from './model.js';
-export { effectiveInvariants, modelDigest, validate } from './model.js';
-export { preview, simulate, describe, instantToUs, normalizeRow } from './runtime.js';
-export type { Binding, Grant, Preview, SimulationStep, Evidence, Trace } from './runtime.js';
+export { effectiveInvariants, entityFields, modelDigest, validate } from './model.js';
+export { preview, simulate, reconcile, describe, instantToUs, normalizeRow } from './runtime.js';
+export type {
+  Binding,
+  Grant,
+  Preview,
+  SimulationStep,
+  FieldDrift,
+  Reconciliation,
+  Scalar,
+  Evidence,
+  Trace,
+} from './runtime.js';

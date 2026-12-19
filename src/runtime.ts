@@ -89,6 +89,18 @@ export type SimulationStep<M extends Model, K extends Key<M>> = Readonly<{
   next: Facts<M, K>['subject'] | undefined;
   decision: Preview<M['decisions'][K]>;
 }>;
+export type Scalar = number | boolean | string | null;
+export type FieldDrift = Readonly<{
+  field: string;
+  predicted: Scalar;
+  observed: Scalar;
+  delta?: number;
+}>;
+export type Reconciliation = Readonly<{
+  matched: boolean;
+  checked: readonly string[];
+  drifts: readonly FieldDrift[];
+}>;
 type Snapshot = RecordKey & Record<string, unknown>;
 type Fields = Model['objects'][string];
 
@@ -560,4 +572,64 @@ export function simulate<M extends Model, K extends Key<M>>(
     if (decision.kind !== 'propose') break;
   }
   return Object.freeze(steps);
+}
+
+// Compare a predicted post-state against an authoritative observed post-state.
+export function reconcile<M extends Model, O extends keyof M['objects'] & string>(
+  model: M,
+  objectName: O,
+  predicted: Readonly<Record<string, unknown>>,
+  observed: Readonly<Record<string, unknown>>,
+  fields?: readonly (keyof M['objects'][O] & string)[],
+): Reconciliation {
+  validate(model);
+  if (!Object.hasOwn(model.objects, objectName)) throw Error('Unknown object: ' + String(objectName));
+  if (!object(predicted) || !object(observed)) throw Error('Expected predicted and observed records');
+  const declared = model.objects[objectName]!;
+  let checked: string[];
+  if (fields === undefined) {
+    checked = Object.keys(declared).sort();
+  } else {
+    if (
+      !Array.isArray(fields) ||
+      new Set(fields).size !== fields.length ||
+      fields.some((k) => typeof k !== 'string' || !Object.hasOwn(declared, k))
+    )
+      throw Error('Invalid reconciliation fields');
+    checked = [...fields];
+  }
+  const scopes = entityFields(declared);
+  const drifts: FieldDrift[] = [];
+  for (const field of checked) {
+    const def = declared[field]!;
+    if (!Object.hasOwn(predicted, field) || !Object.hasOwn(observed, field))
+      throw Error('Missing field in reconciliation record: ' + field);
+    const p = scalar(def, predicted[field]) as Scalar | undefined;
+    const o = scalar(def, observed[field]) as Scalar | undefined;
+    if (p === undefined || o === undefined || (scopes.has(field) && (!positive(p) || !positive(o))))
+      throw Error('Invalid field value in reconciliation record: ' + field);
+    if (p !== o) {
+      let delta: number | undefined;
+      if ('type' in def && def.type === 'int' && typeof p === 'number' && typeof o === 'number') {
+        const diff = BigInt(o) - BigInt(p);
+        if (diff >= BigInt(Number.MIN_SAFE_INTEGER) && diff <= BigInt(Number.MAX_SAFE_INTEGER)) {
+          const n = Number(diff);
+          delta = n === 0 ? 0 : n;
+        }
+      }
+      drifts.push(
+        Object.freeze({
+          field,
+          predicted: p,
+          observed: o,
+          ...(delta !== undefined ? { delta } : {}),
+        }),
+      );
+    }
+  }
+  return Object.freeze({
+    matched: drifts.length === 0,
+    checked: Object.freeze(checked),
+    drifts: Object.freeze(drifts),
+  });
 }

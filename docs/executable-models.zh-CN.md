@@ -45,16 +45,16 @@ import { compileContract } from '@jiaxu/modeling/compiler';
 import { compileGo } from '@jiaxu/modeling/go';
 
 const { types, ir } = compileContract(modelSource);
-const { go, manifest } = compileGo(modelSource, ruleSource);
+const { go, manifest } = compileGo(modelSource, ruleSource, 'release');
 ```
 
-编译声明和规则时只解析源码。已有业务数据可以直接提供授权投影，使用 compileContract 时无需生成数据库表。原有 compile 和 CLI 仍会输出空库 DDL。构建时运行严格类型检查，格式化并编译 Go 代码，逐项对照两端结果。每次发布绑定模型摘要、规则原文摘要、格式化前的程序摘要与时钟单位。保留受审制品及可恢复的证据，单靠摘要无法复原历史判断。
+编译声明和规则时只解析源码。单判断模型可省略第三个参数 `decisionKey`，多判断模型按 `decisionKey` 将每个判断编译到独立的 Go 包。已有业务数据可以直接提供授权投影，使用 compileContract 时无需生成数据库表。原有 compile 和 CLI 仍会输出空库 DDL。构建时运行严格类型检查，格式化并编译 Go 代码，逐项对照两端结果。每次发布绑定模型摘要、规则原文摘要、格式化前的程序摘要与时钟单位。保留受审制品及可恢复的证据，单靠摘要无法复原历史判断。
 
 ## Go 目标的范围
 
-目前只处理一个对象、一个判断和必填的整型或布尔型输入。函数使用[英文示例](executable-models.md)中的具名导出箭头函数和固定参数形式。支持整数常量、布尔运算、比较、条件提前返回及一个最终返回。每次加减单独绑定为常量。调用、循环、可变状态、嵌套算式、文本提议参数等不在此目标的范围内。
+支持多对象模型（含 `shared` 对象）、显式 `select` 投影、可选 `via` 只读关联对象（必填引用或 `nullable: true` 可空引用），以及参与对象投影后的必填整型与布尔字段（无需进入 Go 的文本、日期、时刻或引用字段可通过 `select` 隐去，`[]` 可将关联对象仅投影为 `ID` 与 `Revision`）。当未声明 `via` 时，`Input` 保持原有的扁平结构体；声明 `via` 时，`Input` 附带 `Links` 及带 `ID`、`Revision` 与投影字段的只读 `*<Edge>Link` 结构体。函数使用 `({ subject: s }, nowUs)` 或 `({ subject: s, links: l }, nowUs)` 具名导出箭头函数。支持整数常量、布尔运算、比较、可空关联判空（`l.review === null`、`l.review !== null`，编译器强制要求先判空或通过 `&&`/`||` 短路保护后才能读取 `l.<link>.<field>`）、条件提前返回及一个最终返回。每次加减单独绑定为常量。调用、循环、可变状态、嵌套算式、文本提议参数等不在此目标的范围内。
 
-Go 按 IEEE 754 双精度逐步计算每次加减和比较，与 JS 执行 TS 规则的方式完全相同。因此两端对任何输入都给出同一结论，中间值超过 2^53 时也一样。与 `preview()` 相同，时钟超出安全整数范围返回 `not_authorized`，整数输入越界返回 `invalid_subject_shape`，整数结果越界返回 `invalid_result`。实际的件数和时间戳达不到这个量级。依赖这种数值的规则，在两种语言里会同样出错。生成文件声明 `package policy`，每个判断放在单独的 Go 包里。
+Go 按 IEEE 754 双精度逐步计算每次加减和比较，与 JS 执行 TS 规则的方式完全相同。因此两端对任何输入都给出同一结论，中间值超过 2^53 时也一样。与 `preview()` 相同，时钟超出安全整数范围返回 `not_authorized`，主体整数字段越界返回 `invalid_subject_shape`，必填关联对象缺失返回 `missing_reference`（`need`），关联对象的 `ID`、`Revision` 或整数字段不合法返回 `invalid_reference_shape`，同一关联记录出现不一致快照返回 `conflicting_evidence`（`need`），整数结果越界返回 `invalid_result`。实际的件数和时间戳达不到这个量级。依赖这种数值的规则，在两种语言里会同样出错。生成文件保持零标准库依赖并声明 `package policy`，每个判断放在单独的 Go 包里。
 
 生成的 policy.Decide 使用 UTC 微秒和 Go 1.24 以上的 JSON 标签，运行无需 Node。Go 接入方在构造输入前验证字段齐备性、身份、可见范围、引用、版本和时效，避免把未提供的字段当作零值。真实提交时在共享资源锁内重新读取事实并求值，核对审批、参数和幂等键，在事务中写入变化及回执。模拟值不能直接落账。
 
@@ -74,6 +74,13 @@ TS 与 Go 结果一致，只说明编译器保留了规则。两端来自同一�
 
 `policy.Step(s, nowUs)` 按值接收一份已授权的输入，调用生成的判断，仅把本次提议中声明的字段变化放到返回副本。保留起点，可从同一份输入尝试不同的先后顺序。继续推演时传入上一步的副本，每步明确时间。答复、补证、拒绝和无变化声明的提议保留输入。调用方不能向 Step 传入自己拼装的变化。
 
-需要对一组显式时间点 `clocksUs` 连续推演时，可在 TS 中调用 `simulate(model, key, grant, clocksUs, input, binding)`，或在生成的 Go 代码中调用 `policy.Simulate(initial, clocksUs)`。两者都从基线副本出发，第 `0` 步标记 `hypothetical: false`，后续基于未执行提议继续推演的分支步标记 `hypothetical: true`；仅在提议通过不变量核验后推进状态，一旦某一步返回 `answer`、`need` 或 `deny`（含 `invariant_violated` 与越界时钟）即刻停止，绝不改动原始基线输入。
+需要对一组显式时间点 `clocksUs` 连续推演时，可在 TS 中调用 `simulate(model, key, grant, clocksUs, input, binding)`，或在生成的 Go 代码中调用 `policy.Simulate(initial, clocksUs)`。两者都从基线副本出发，第 `0` 步标记 `hypothetical: false`，后续基于未执行提议继续推演的分支步标记 `hypothetical: true`；只读关联对象在整条推演轨迹中保持原封不动，主体状态仅在提议通过不变量核验后推进，一旦某一步返回 `answer`、`need` 或 `deny`（含 `invariant_violated` 与越界时钟）即刻停止，绝不改动原始基线输入。
 
-这是单个对象的纯计算。多个对象共享的数量只能在同一方案中计算一次。接入方负责选择基线、检查证据版本、隔离分支与重新取证。正式签发需要独立授权和事务内复核，不能把模拟副本直接落账。程序结构更新后摘要会改变，升级时需重新生成并保留历史版本。
+## 核对预测状态与权威观测
+
+当宿主在真实事务中完成操作并取得权威业务回执（例如真实的出库、发运或盘点记录，而非调用方自报的完成标记）后，可在 TS 中调用 `reconcile(model, objectName, predicted, observed, fields?)`，或在生成的零依赖 Go 代码中调用 `policy.Reconcile(predicted, observed)`，将预测的后置状态与实际观测状态逐字段比对：
+
+- 两者按确定性的字段顺序核对主体字段，仅当全部核对字段一致时返回 `matched: true`。
+- 每个偏差项 `FieldDrift` 记录 `{ field, predicted, observed }`，并在两个值均为安全整数且差值未越界时自动附带精确有符号差值 `delta = observed - predicted`。
+
+接入方负责选择基线、检查证据版本、隔离分支与重新取证。正式签发需要独立授权和事务内复核，不能把模拟副本直接落账。程序结构更新后摘要会改变，升级时需重新生成并保留历史版本。
