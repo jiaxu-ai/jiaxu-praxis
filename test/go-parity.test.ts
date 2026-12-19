@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { modelDigest, preview, type Model } from '@jiaxu/modeling';
+import { modelDigest, preview, simulate, type Model } from '@jiaxu/modeling';
 import { compileGo } from '@jiaxu/modeling/go';
 
 const go = (() => {
@@ -27,8 +27,13 @@ const max = Number.MAX_SAFE_INTEGER;
 const runner = readFileSync(new URL('./go-runner/main.go', import.meta.url), 'utf8');
 
 type Case = { nowUs: number; subject: Record<string, number | boolean>; expect?: unknown };
+type TrajectoryCase = {
+  clocksUs: number[];
+  subject: Record<string, number | boolean>;
+  expectSteps?: unknown[];
+};
 
-async function compare(model: Model, rule: string, cases: Case[]) {
+async function compare(model: Model, rule: string, cases: Case[], trajectories: TrajectoryCase[] = []) {
   const source = 'export default ' + JSON.stringify(model) + ' as const;';
   const { go: program, manifest } = compileGo(source, rule);
   const dir = mkdtempSync(join(tmpdir(), 'praxis-go-'));
@@ -41,27 +46,31 @@ async function compare(model: Model, rule: string, cases: Case[]) {
     const env = { ...process.env, GOWORK: 'off', GOPROXY: 'off', GOFLAGS: '-mod=mod' };
     execFileSync('gofmt', ['-l', '.'], { cwd: dir, env });
     execFileSync('go', ['vet', './...'], { cwd: dir, env, stdio: 'pipe' });
+    const payload = [
+      ...cases.map((c) => ({ NowUs: c.nowUs, Subject: c.subject })),
+      ...trajectories.map((t) => ({ ClocksUs: t.clocksUs, Subject: t.subject })),
+    ];
     const results = JSON.parse(
       execFileSync('go', ['run', '.'], {
         cwd: dir,
         env,
-        input: JSON.stringify(cases.map((c) => ({ NowUs: c.nowUs, Subject: c.subject }))),
+        input: JSON.stringify(payload),
         encoding: 'utf8',
       }),
-    ) as unknown[];
+    ) as Record<string, unknown>[];
     const decide = (await import(pathToFileURL(join(dir, 'rule.mts')).href))[manifest.decision];
     const identity = { tenant_id: 1, entity_id: 1, id: 1, revision: 'r1' };
+    const grant = {
+      ...identity,
+      actor: 'fixture',
+      namespace: model.namespace,
+      version: model.version,
+      modelDigest: manifest.modelDigest,
+      ruleVersion: manifest.digest,
+      decision: manifest.decision,
+      expiresUs: max,
+    };
     cases.forEach((c, i) => {
-      const grant = {
-        ...identity,
-        actor: 'fixture',
-        namespace: model.namespace,
-        version: model.version,
-        modelDigest: manifest.modelDigest,
-        ruleVersion: manifest.digest,
-        decision: manifest.decision,
-        expiresUs: max,
-      };
       const ts = preview(
         model,
         manifest.decision,
@@ -77,6 +86,35 @@ async function compare(model: Model, rule: string, cases: Case[]) {
         Decision: outcome,
       }, context);
       if (c.expect) assert.deepEqual(outcome, c.expect, context);
+    });
+    trajectories.forEach((t, j) => {
+      const baseline = structuredClone({ subject: { ...identity, ...t.subject }, links: {} });
+      const tsSteps = simulate(
+        model,
+        manifest.decision,
+        grant,
+        t.clocksUs,
+        baseline,
+        { version: manifest.digest, decide },
+      );
+      // Verify TS baseline remained completely untouched.
+      assert.deepEqual(baseline, { subject: { ...identity, ...t.subject }, links: {} });
+      const normalizedTsSteps = tsSteps.map((s) => {
+        const { trace, mode, evidence, ...decision } = s.decision as Record<string, unknown>;
+        const { tenant_id, entity_id, id, revision, ...next } = (s.next ?? {}) as Record<string, unknown>;
+        return {
+          step: s.step,
+          nowUs: s.nowUs,
+          hypothetical: s.hypothetical,
+          next,
+          decision,
+        };
+      });
+      const goEntry = results[cases.length + j] as { Steps?: unknown[] };
+      const goSteps = goEntry.Steps ?? [];
+      const context = JSON.stringify(t);
+      assert.deepEqual(goSteps, normalizedTsSteps, context);
+      if (t.expectSteps) assert.deepEqual(normalizedTsSteps, t.expectSteps, context);
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -160,3 +198,337 @@ test('an intermediate value beyond 2^53 gives the same decision in TS and Go', {
   for (const cycles of [-max, -2, 0, 49, 50, max]) for (const previous of [-max, -1, 0, max]) cases.push(at(cycles, previous));
   await compare(machine, review, cases);
 });
+
+test(
+  'increment transitions, conservation invariants, structured needs, gap answers and multi-step Simulate match in TS and Go',
+  { skip },
+  async () => {
+    const stock = {
+      namespace: 'inventory',
+      version: 1,
+      objects: {
+        bin: {
+          free: { type: 'int' },
+          reserved: { type: 'int' },
+          requested: { type: 'int' },
+          counted: { type: 'bool' },
+        },
+      },
+      invariants: {
+        bin: {
+          nonNegative: ['free', 'reserved'],
+          conserve: [['free', 'reserved']],
+        },
+      },
+      decisions: {
+        allocate: {
+          on: 'bin',
+          needs: {
+            cycle_count: {
+              missing: ['counted', 'free'],
+              suppliedBy: 'warehouse_counter',
+            },
+          },
+          answer: {
+            confirmable: { type: 'int' },
+            gap: { type: 'int' },
+            missing_fact: { type: 'text' },
+          },
+          intents: {
+            reserve_stock: { qty: { type: 'int' } },
+          },
+          transitions: {
+            reserve_stock: {
+              free: { sub: 'qty' },
+              reserved: { add: 'qty' },
+            },
+          },
+        },
+      },
+    } as const satisfies Model;
+
+    const allocate = `export const allocate = ({ subject: s }, nowUs: number) => {
+  if (!s.counted) return { kind: 'need', code: 'cycle_count', reason: 'Verify physical count.' };
+  if (s.requested <= 0) return { kind: 'deny', code: 'invalid_request', reason: 'Request must be positive.' };
+  if (s.free < s.requested) {
+    if (s.free <= 0) {
+      return {
+        kind: 'answer',
+        value: { confirmable: 0, gap: s.requested, missing_fact: 'replenishment_receipt' },
+        reason: 'No free stock remaining.',
+      };
+    }
+    const confirmable = s.free;
+    const gap = s.requested - confirmable;
+    return {
+      kind: 'answer',
+      value: { confirmable: confirmable, gap: gap, missing_fact: 'replenishment_receipt' },
+      reason: 'Partial stock available.',
+    };
+  }
+  return { kind: 'propose', intent: 'reserve_stock', params: { qty: s.requested }, reason: 'Reserve stock.' };
+};`;
+
+    const bin = (free: number, reserved: number, requested: number, counted = true, nowUs = 10) => ({
+      nowUs,
+      subject: { free, reserved, requested, counted },
+    });
+
+    const cases: Case[] = [
+      {
+        ...bin(10, 2, 4),
+        expect: {
+          kind: 'propose',
+          intent: 'reserve_stock',
+          params: { qty: 4 },
+          changes: { free: 6, reserved: 6 },
+          reason: 'Reserve stock.',
+        },
+      },
+      {
+        ...bin(10, 2, 4, false),
+        expect: {
+          kind: 'need',
+          code: 'cycle_count',
+          missing: ['counted', 'free'],
+          suppliedBy: 'warehouse_counter',
+          reason: 'Verify physical count.',
+        },
+      },
+      {
+        ...bin(3, 5, 10),
+        expect: {
+          kind: 'answer',
+          value: { confirmable: 3, gap: 7, missing_fact: 'replenishment_receipt' },
+          reason: 'Partial stock available.',
+        },
+      },
+      {
+        ...bin(0, 8, 5),
+        expect: {
+          kind: 'answer',
+          value: { confirmable: 0, gap: 5, missing_fact: 'replenishment_receipt' },
+          reason: 'No free stock remaining.',
+        },
+      },
+      // Reserved delta overflows MAX_SAFE_INTEGER -> refused as invalid_result in both TS and Go.
+      {
+        ...bin(10, max, 1),
+        expect: { kind: 'deny', code: 'invalid_result', reason: 'invalid_result' },
+      },
+      // Initial reserved < 0 still violates post-state nonNegative -> refused as invariant_violated.
+      {
+        ...bin(10, -5, 2),
+        expect: { kind: 'deny', code: 'invariant_violated', reason: 'invariant_violated' },
+      },
+    ];
+
+    const trajectories: TrajectoryCase[] = [
+      // Empty clock sequence
+      { clocksUs: [], subject: { free: 10, reserved: 2, requested: 4, counted: true }, expectSteps: [] },
+      // Two valid reservations followed by a gap-aware answer that halts before clock 400
+      {
+        clocksUs: [100, 200, 300, 400],
+        subject: { free: 10, reserved: 2, requested: 4, counted: true },
+        expectSteps: [
+          {
+            step: 0,
+            nowUs: 100,
+            hypothetical: false,
+            next: { free: 6, reserved: 6, requested: 4, counted: true },
+            decision: {
+              kind: 'propose',
+              intent: 'reserve_stock',
+              params: { qty: 4 },
+              changes: { free: 6, reserved: 6 },
+              reason: 'Reserve stock.',
+            },
+          },
+          {
+            step: 1,
+            nowUs: 200,
+            hypothetical: true,
+            next: { free: 2, reserved: 10, requested: 4, counted: true },
+            decision: {
+              kind: 'propose',
+              intent: 'reserve_stock',
+              params: { qty: 4 },
+              changes: { free: 2, reserved: 10 },
+              reason: 'Reserve stock.',
+            },
+          },
+          {
+            step: 2,
+            nowUs: 300,
+            hypothetical: true,
+            next: { free: 2, reserved: 10, requested: 4, counted: true },
+            decision: {
+              kind: 'answer',
+              value: { confirmable: 2, gap: 2, missing_fact: 'replenishment_receipt' },
+              reason: 'Partial stock available.',
+            },
+          },
+        ],
+      },
+      // Halts immediately on step 0 structured need
+      {
+        clocksUs: [100, 200],
+        subject: { free: 10, reserved: 2, requested: 4, counted: false },
+        expectSteps: [
+          {
+            step: 0,
+            nowUs: 100,
+            hypothetical: false,
+            next: { free: 10, reserved: 2, requested: 4, counted: false },
+            decision: {
+              kind: 'need',
+              code: 'cycle_count',
+              missing: ['counted', 'free'],
+              suppliedBy: 'warehouse_counter',
+              reason: 'Verify physical count.',
+            },
+          },
+        ],
+      },
+      // Halts on step 1 unsafe clock
+      {
+        clocksUs: [100, 2 ** 53, 300],
+        subject: { free: 10, reserved: 2, requested: 4, counted: true },
+      },
+    ];
+
+    await compare(stock, allocate, cases, trajectories);
+  },
+);
+
+test(
+  'non-conserving transitions and > 2^53 conservation discrepancies are caught identically in TS and Go',
+  { skip },
+  async () => {
+    const faultyStock = {
+      namespace: 'inventory',
+      version: 1,
+      objects: {
+        bin: { free: { type: 'int' }, reserved: { type: 'int' }, out_qty: { type: 'int' }, in_qty: { type: 'int' } },
+      },
+      decisions: {
+        transfer: {
+          on: 'bin',
+          intents: {
+            move: { out_qty: { type: 'int' }, in_qty: { type: 'int' } },
+          },
+          transitions: {
+            // Faulty mapping: free subtracts out_qty while reserved adds in_qty.
+            move: {
+              free: { sub: 'out_qty' },
+              reserved: { add: 'in_qty' },
+            },
+          },
+          invariants: {
+            nonNegative: ['free', 'reserved'],
+            conserve: [['free', 'reserved']],
+          },
+        },
+      },
+    } as const satisfies Model;
+
+    const transfer = `export const transfer = ({ subject: s }, nowUs: number) => {
+  return { kind: 'propose', intent: 'move', params: { out_qty: s.out_qty, in_qty: s.in_qty }, reason: 'Move stock.' };
+};`;
+
+    const at = (free: number, reserved: number, out_qty: number, in_qty: number) => ({
+      nowUs: 1,
+      subject: { free, reserved, out_qty, in_qty },
+    });
+
+    const cases: Case[] = [
+      // Equal quantities conserve total and stay non-negative.
+      {
+        ...at(10, 2, 4, 4),
+        expect: {
+          kind: 'propose',
+          intent: 'move',
+          params: { out_qty: 4, in_qty: 4 },
+          changes: { free: 6, reserved: 6 },
+          reason: 'Move stock.',
+        },
+      },
+      // Non-conserving quantities caught by conserve invariant.
+      {
+        ...at(10, 2, 4, 3),
+        expect: { kind: 'deny', code: 'invariant_violated', reason: 'invariant_violated' },
+      },
+      // Conserved sum, but free drops below 0 -> caught by nonNegative invariant.
+      {
+        ...at(3, 5, 4, 4),
+        expect: { kind: 'deny', code: 'invariant_violated', reason: 'invariant_violated' },
+      },
+      // Above 2^53 where float64 loses 1 unit: MAX_SAFE_INTEGER + 2 -> MAX_SAFE_INTEGER + 1 caught!
+      {
+        ...at(max, 2, 0, -1),
+        expect: { kind: 'deny', code: 'invariant_violated', reason: 'invariant_violated' },
+      },
+      // Above 2^53 exact conserving transfer succeeds in both TS and Go!
+      {
+        ...at(max, 2, 1, 1),
+        expect: {
+          kind: 'propose',
+          intent: 'move',
+          params: { out_qty: 1, in_qty: 1 },
+          changes: { free: max - 1, reserved: 3 },
+          reason: 'Move stock.',
+        },
+      },
+    ];
+
+    const trajectories: TrajectoryCase[] = [
+      // Step 0 reserves 4 (free=6, reserved=6); step 1 reserves 4 (free=2, reserved=10);
+      // step 2 tries to reserve 4 -> free=-2 violates nonNegative -> halts at step 2 with free=2, reserved=10!
+      {
+        clocksUs: [10, 20, 30, 40],
+        subject: { free: 10, reserved: 2, out_qty: 4, in_qty: 4 },
+        expectSteps: [
+          {
+            step: 0,
+            nowUs: 10,
+            hypothetical: false,
+            next: { free: 6, reserved: 6, out_qty: 4, in_qty: 4 },
+            decision: {
+              kind: 'propose',
+              intent: 'move',
+              params: { out_qty: 4, in_qty: 4 },
+              changes: { free: 6, reserved: 6 },
+              reason: 'Move stock.',
+            },
+          },
+          {
+            step: 1,
+            nowUs: 20,
+            hypothetical: true,
+            next: { free: 2, reserved: 10, out_qty: 4, in_qty: 4 },
+            decision: {
+              kind: 'propose',
+              intent: 'move',
+              params: { out_qty: 4, in_qty: 4 },
+              changes: { free: 2, reserved: 10 },
+              reason: 'Move stock.',
+            },
+          },
+          {
+            step: 2,
+            nowUs: 30,
+            hypothetical: true,
+            next: { free: 2, reserved: 10, out_qty: 4, in_qty: 4 },
+            decision: {
+              kind: 'deny',
+              code: 'invariant_violated',
+              reason: 'invariant_violated',
+            },
+          },
+        ],
+      },
+    ];
+
+    await compare(faultyStock, transfer, cases, trajectories);
+  },
+);

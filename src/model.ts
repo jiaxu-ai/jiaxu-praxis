@@ -6,20 +6,32 @@ export type Primitive = Readonly<{
 }>;
 export type Field = Primitive | Readonly<{ ref: string; nullable?: true; entityField?: string }>;
 type Shape = Readonly<Record<string, Primitive>>;
+export type Transition = string | Readonly<{ add: string }> | Readonly<{ sub: string }>;
+export type Invariants = Readonly<{
+  nonNegative?: readonly string[];
+  conserve?: readonly (readonly string[])[];
+}>;
+export type Need = Readonly<{
+  missing: readonly string[];
+  suppliedBy: string;
+}>;
 export type Definition = Readonly<{
   on: string;
   via?: readonly string[];
   select?: Readonly<Record<string, readonly string[]>>;
   answer?: Shape;
   intents?: Readonly<Record<string, Shape>>;
-  // Per intent: a projected subject field receives a validated parameter.
-  transitions?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  // Per intent: a projected subject field receives a validated parameter or delta.
+  transitions?: Readonly<Record<string, Readonly<Record<string, Transition>>>>;
+  invariants?: Invariants;
+  needs?: Readonly<Record<string, Need>>;
 }>;
 export type Model = Readonly<{
   namespace: string;
   version: number;
   shared?: readonly string[];
   objects: Readonly<Record<string, Readonly<Record<string, Field>>>>;
+  invariants?: Readonly<Record<string, Invariants>>;
   decisions: Readonly<Record<string, Definition>>;
 }>;
 
@@ -74,8 +86,10 @@ type Proposal<I> = {
 }[keyof I & string];
 
 export type Refusal = Readonly<{ kind: 'need' | 'deny'; code: string; reason: string }>;
+type NeedCode<D> = D extends { needs: infer N } ? keyof N & string : string;
 type DeclaredDecision<D> =
-  | Refusal
+  | Readonly<{ kind: 'deny'; code: string; reason: string }>
+  | Readonly<{ kind: 'need'; code: NeedCode<D>; reason: string }>
   | (Readonly<{ kind: 'answer'; reason: string }> &
       (D extends { answer: infer A } ? { readonly value: Values<A> } : { readonly code: string }))
   | (D extends { intents: infer I } ? Proposal<I> : never);
@@ -108,8 +122,14 @@ export function exact(o: Record<string, unknown>, keys: readonly string[]): bool
   return Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k));
 }
 export const identityFields = Object.freeze(['tenant_id', 'entity_id', 'id', 'revision'] as const);
+export function validText(v: unknown): v is string {
+  return typeof v === 'string' && !/[\uD800-\uDFFF]/u.test(v) && !v.includes('\0');
+}
 export function isIdentifier(s: unknown): s is string {
   return typeof s === 'string' && /^[a-z][a-z0-9_]*$/.test(s) && !['constructor', 'prototype'].includes(s);
+}
+function isMissingFact(s: unknown): s is string {
+  return typeof s === 'string' && s.split('.').every(isIdentifier);
 }
 function identifier(s: unknown): asserts s is string {
   if (!isIdentifier(s)) throw Error('Invalid or reserved identifier: ' + String(s));
@@ -142,10 +162,54 @@ function names(input: unknown): asserts input is string[] {
   if (!Array.isArray(input) || !input.every(isIdentifier) || new Set(input).size !== input.length)
     throw Error('Expected unique identifiers');
 }
-function checkDecision(d: unknown, objects: Record<string, unknown>) {
+function checkInvariants(inv: unknown, fields: Record<string, unknown>, projection?: unknown) {
+  if (!object(inv) || !subset(inv, ['nonNegative', 'conserve']) || !Object.keys(inv).length)
+    throw Error('Invalid invariants');
+  const checkField = (k: string) => {
+    const f = Object.hasOwn(fields, k) ? fields[k] : undefined;
+    if (
+      !field(f) ||
+      'ref' in f ||
+      f.type !== 'int' ||
+      f.nullable ||
+      (Array.isArray(projection) && !projection.includes(k))
+    )
+      throw Error('Invalid invariant field: ' + k);
+  };
+  if ('nonNegative' in inv) {
+    names(inv.nonNegative);
+    if (!inv.nonNegative.length) throw Error('Expected nonNegative fields');
+    for (const k of inv.nonNegative) checkField(k);
+  }
+  if ('conserve' in inv) {
+    if (!Array.isArray(inv.conserve) || !inv.conserve.length) throw Error('Expected conserve field groups');
+    for (const group of inv.conserve) {
+      names(group);
+      if (group.length < 2) throw Error('Conserve invariant requires at least two fields');
+      for (const k of group) checkField(k);
+    }
+  }
+}
+export function effectiveInvariants(model: Model, d: Definition): Invariants | undefined {
+  const obj = model.invariants?.[d.on];
+  const dec = d.invariants;
+  if (!obj && !dec) return undefined;
+  const nonNegative = [...new Set([...(obj?.nonNegative ?? []), ...(dec?.nonNegative ?? [])])];
+  const conserve = [...(obj?.conserve ?? []), ...(dec?.conserve ?? [])];
+  if (!nonNegative.length && !conserve.length) return undefined;
+  return {
+    ...(nonNegative.length ? { nonNegative } : {}),
+    ...(conserve.length ? { conserve } : {}),
+  };
+}
+function checkDecision(
+  d: unknown,
+  objects: Record<string, unknown>,
+  objectInvariants?: Record<string, unknown>,
+) {
   if (
     !object(d) ||
-    !subset(d, ['on', 'via', 'select', 'answer', 'intents', 'transitions']) ||
+    !subset(d, ['on', 'via', 'select', 'answer', 'intents', 'transitions', 'invariants', 'needs']) ||
     !isIdentifier(d.on)
   )
     throw Error('Invalid decision');
@@ -193,17 +257,19 @@ function checkDecision(d: unknown, objects: Record<string, unknown>) {
       shape(params);
     }
   }
+  const projection = object(d.select) ? d.select[d.on] : undefined;
   if ('transitions' in d) {
     if (!object(d.transitions) || !Object.keys(d.transitions).length || !object(d.intents))
       throw Error('Expected transitions on declared intents');
     const scope = entityFields(fields as Model['objects'][string]);
-    const projection = object(d.select) ? d.select[d.on] : undefined;
     for (const [intent, changes] of Object.entries(d.transitions)) {
       const params = Object.hasOwn(d.intents, intent) ? d.intents[intent] : undefined;
       if (!object(params) || !object(changes) || !Object.keys(changes).length)
         throw Error('Unknown or empty transition: ' + intent);
-      for (const [target, key] of Object.entries(changes)) {
+      for (const [target, spec] of Object.entries(changes)) {
         const f = Object.hasOwn(fields, target) ? fields[target] : undefined;
+        const delta = object(spec) && (exact(spec, ['add']) || exact(spec, ['sub']));
+        const key = typeof spec === 'string' ? spec : delta ? ('add' in spec ? spec.add : spec.sub) : undefined;
         const v = isIdentifier(key) && Object.hasOwn(params, key) ? params[key] : undefined;
         if (
           !field(f) ||
@@ -214,11 +280,31 @@ function checkDecision(d: unknown, objects: Record<string, unknown>) {
           f.nullable ||
           v.nullable ||
           scope.has(target) ||
-          !['int', 'bool'].includes(f.type) ||
+          (delta ? f.type !== 'int' : !['int', 'bool'].includes(f.type)) ||
           (Array.isArray(projection) && !projection.includes(target))
         )
           throw Error('Invalid transition field: ' + target);
       }
+    }
+    if (objectInvariants && Object.hasOwn(objectInvariants, d.on))
+      checkInvariants(objectInvariants[d.on], fields, projection);
+  }
+  if ('invariants' in d) checkInvariants(d.invariants, fields, projection);
+  if ('needs' in d) {
+    if (!object(d.needs) || !Object.keys(d.needs).length) throw Error('Expected declared needs');
+    for (const [code, spec] of Object.entries(d.needs)) {
+      identifier(code);
+      if (
+        !object(spec) ||
+        !exact(spec, ['missing', 'suppliedBy']) ||
+        !validText(spec.suppliedBy) ||
+        !spec.suppliedBy.trim() ||
+        !Array.isArray(spec.missing) ||
+        !spec.missing.length ||
+        !spec.missing.every(isMissingFact) ||
+        new Set(spec.missing).size !== spec.missing.length
+      )
+        throw Error('Invalid need declaration: ' + code);
     }
   }
 }
@@ -226,7 +312,7 @@ function checkDecision(d: unknown, objects: Record<string, unknown>) {
 export function validate(value: unknown): asserts value is Model {
   if (
     !object(value) ||
-    !subset(value, ['namespace', 'version', 'objects', 'decisions', 'shared']) ||
+    !subset(value, ['namespace', 'version', 'objects', 'decisions', 'shared', 'invariants']) ||
     !object(value.objects) ||
     !object(value.decisions) ||
     !Object.keys(value.objects).length
@@ -256,9 +342,18 @@ export function validate(value: unknown): asserts value is Model {
       }
     }
   }
+  if ('invariants' in value) {
+    if (!object(value.invariants) || !Object.keys(value.invariants).length)
+      throw Error('Expected object invariants');
+    for (const [type, inv] of Object.entries(value.invariants)) {
+      if (!Object.hasOwn(value.objects, type)) throw Error('Unknown invariant object: ' + type);
+      checkInvariants(inv, value.objects[type] as Record<string, unknown>);
+    }
+  }
+  const objectInvariants = 'invariants' in value && object(value.invariants) ? value.invariants : undefined;
   for (const [name, d] of Object.entries(value.decisions)) {
     identifier(name);
-    checkDecision(d, value.objects);
+    checkDecision(d, value.objects, objectInvariants);
   }
 }
 
