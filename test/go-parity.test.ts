@@ -1289,3 +1289,807 @@ test(
     );
   },
 );
+
+test(
+  'bounded integer range invariants (invariants.bounds) and merged object+decision bounds match in TS and Go',
+  { skip },
+  async () => {
+    const chamberModel = {
+      namespace: 'workcell',
+      version: 1,
+      objects: {
+        chamber: {
+          setpoint_c: { type: 'int' },
+          trim_c: { type: 'int' },
+          delta_c: { type: 'int' },
+          armed: { type: 'bool' },
+        },
+      },
+      invariants: {
+        chamber: {
+          bounds: {
+            setpoint_c: { min: -40, max: 200 },
+            trim_c: { min: -15 },
+          },
+        },
+      },
+      decisions: {
+        adjust: {
+          on: 'chamber',
+          invariants: {
+            bounds: {
+              // Tightens setpoint_c to [-10, 100] and adds max: 15 to trim_c [-15, 15].
+              setpoint_c: { min: -10, max: 100 },
+              trim_c: { max: 15 },
+            },
+          },
+          intents: {
+            shift: { delta_c: { type: 'int' }, trim_c: { type: 'int' } },
+          },
+          transitions: {
+            shift: {
+              setpoint_c: { add: 'delta_c' },
+              trim_c: 'trim_c',
+            },
+          },
+        },
+      },
+    } as const satisfies Model;
+
+    const adjustRule = `export const adjust = ({ subject: s }, nowUs: number) => {
+  if (!s.armed) return { kind: 'need', code: 'arm_chamber', reason: 'Arm chamber first.' };
+  return { kind: 'propose', intent: 'shift', params: { delta_c: s.delta_c, trim_c: s.trim_c }, reason: 'Adjust.' };
+};`;
+
+    const at = (setpoint_c: number, trim_c: number, delta_c: number, armed = true) => ({
+      nowUs: 100,
+      subject: { setpoint_c, trim_c, delta_c, armed },
+    });
+
+    const cases: Case[] = [
+      // Exact merged min boundary (-10 and -15) succeeds
+      {
+        ...at(5, -15, -15),
+        expect: {
+          kind: 'propose',
+          intent: 'shift',
+          params: { delta_c: -15, trim_c: -15 },
+          changes: { setpoint_c: -10, trim_c: -15 },
+          reason: 'Adjust.',
+        },
+      },
+      // 1 unit below merged min (-11 < -10, even though >= object min -40) refuses as invariant_violated
+      {
+        ...at(5, 0, -16),
+        expect: { kind: 'deny', code: 'invariant_violated', reason: 'invariant_violated' },
+      },
+      // Exact merged max boundary (100 and 15) succeeds
+      {
+        ...at(80, 15, 20),
+        expect: {
+          kind: 'propose',
+          intent: 'shift',
+          params: { delta_c: 20, trim_c: 15 },
+          changes: { setpoint_c: 100, trim_c: 15 },
+          reason: 'Adjust.',
+        },
+      },
+      // 1 unit above merged max (101 > 100) or trim_c out of [-15, 15] refuses as invariant_violated
+      {
+        ...at(80, 0, 21),
+        expect: { kind: 'deny', code: 'invariant_violated', reason: 'invariant_violated' },
+      },
+      {
+        ...at(50, -16, 0),
+        expect: { kind: 'deny', code: 'invariant_violated', reason: 'invariant_violated' },
+      },
+      {
+        ...at(50, 16, 0),
+        expect: { kind: 'deny', code: 'invariant_violated', reason: 'invariant_violated' },
+      },
+      // Safe-integer overflow still refuses as invalid_result before bounds check
+      {
+        ...at(max, 0, 1),
+        expect: { kind: 'deny', code: 'invalid_result', reason: 'invalid_result' },
+      },
+    ];
+
+    const trajectories: TrajectoryCase[] = [
+      // Advances 40 -> 70 -> 100, then halts on step 2 (130 > 100) with invariant_violated leaving setpoint_c at 100
+      {
+        clocksUs: [10, 20, 30, 40],
+        subject: { setpoint_c: 40, trim_c: 5, delta_c: 30, armed: true },
+        expectSteps: [
+          {
+            step: 0,
+            nowUs: 10,
+            hypothetical: false,
+            next: { setpoint_c: 70, trim_c: 5, delta_c: 30, armed: true },
+            decision: {
+              kind: 'propose',
+              intent: 'shift',
+              params: { delta_c: 30, trim_c: 5 },
+              changes: { setpoint_c: 70, trim_c: 5 },
+              reason: 'Adjust.',
+            },
+          },
+          {
+            step: 1,
+            nowUs: 20,
+            hypothetical: true,
+            next: { setpoint_c: 100, trim_c: 5, delta_c: 30, armed: true },
+            decision: {
+              kind: 'propose',
+              intent: 'shift',
+              params: { delta_c: 30, trim_c: 5 },
+              changes: { setpoint_c: 100, trim_c: 5 },
+              reason: 'Adjust.',
+            },
+          },
+          {
+            step: 2,
+            nowUs: 30,
+            hypothetical: true,
+            next: { setpoint_c: 100, trim_c: 5, delta_c: 30, armed: true },
+            decision: {
+              kind: 'deny',
+              code: 'invariant_violated',
+              reason: 'invariant_violated',
+            },
+          },
+        ],
+      },
+    ];
+
+    await compare(chamberModel, adjustRule, cases, trajectories);
+  },
+);
+
+type CollectionItemRecord = Record<string, number | boolean | string>;
+type CollectionPayload = { complete: boolean; items: CollectionItemRecord[] | null } | null;
+type CollectionCase = {
+  nowUs: number;
+  subjectId?: number;
+  subject: Record<string, number | boolean>;
+  links: Record<string, LinkedRecord>;
+  collections: Record<string, CollectionPayload>;
+  expect?: unknown;
+};
+type CollectionTrajectoryCase = {
+  clocksUs: number[];
+  subjectId?: number;
+  subject: Record<string, number | boolean>;
+  links: Record<string, LinkedRecord>;
+  collections: Record<string, CollectionPayload>;
+  expectSteps?: unknown[];
+};
+
+async function compareCollections(
+  model: Model,
+  rule: string,
+  decisionKey: string,
+  cases: CollectionCase[],
+  trajectories: CollectionTrajectoryCase[],
+  reconcileCases: ReconcileCase[],
+) {
+  const source = 'export default ' + JSON.stringify(model) + ' as const;';
+  const { go: program, manifest } = compileGo(source, rule, decisionKey);
+  assert.doesNotMatch(program, /\bimport\b/);
+  const dir = mkdtempSync(join(tmpdir(), 'praxis-go-'));
+  try {
+    writeFileSync(join(dir, 'go.mod'), 'module parity\n\ngo 1.24\n');
+    execFileSync('mkdir', [join(dir, 'policy')]);
+    writeFileSync(join(dir, 'policy/generated.go'), program);
+    writeFileSync(join(dir, 'main.go'), runner);
+    const runtimeEntryUrl = new URL('../dist/index.js', import.meta.url).href;
+    const runtimeRule = rule.replaceAll("'@jiaxu/modeling'", JSON.stringify(runtimeEntryUrl));
+    writeFileSync(join(dir, 'rule.mts'), runtimeRule);
+    const env = { ...process.env, GOWORK: 'off', GOPROXY: 'off', GOFLAGS: '-mod=mod' };
+    execFileSync('gofmt', ['-l', '.'], { cwd: dir, env });
+    execFileSync('go', ['vet', './...'], { cwd: dir, env, stdio: 'pipe' });
+
+    const d = model.decisions[decisionKey]!;
+    const via = d.via ?? [];
+    const hasVia = via.length > 0;
+    const toGoInput = (
+      id: number,
+      subject: Record<string, number | boolean>,
+      links: Record<string, LinkedRecord>,
+      collections: Record<string, CollectionPayload>,
+    ) => ({
+      id,
+      ...subject,
+      ...(hasVia ? { links } : {}),
+      collections,
+    });
+
+    const defaultCols = { reservations: { complete: true, items: [] } };
+    const payload = [
+      ...cases.map((c) => ({
+        NowUs: c.nowUs,
+        Subject: toGoInput(c.subjectId ?? 1, c.subject, c.links, c.collections),
+      })),
+      ...trajectories.map((t) => ({
+        ClocksUs: t.clocksUs,
+        Subject: toGoInput(t.subjectId ?? 1, t.subject, t.links, t.collections),
+      })),
+      ...reconcileCases.map((r) => ({
+        Predicted: toGoInput(1, r.predicted, r.links ?? {}, defaultCols),
+        Observed: toGoInput(1, r.observed, r.links ?? {}, defaultCols),
+      })),
+    ];
+
+    const results = JSON.parse(
+      execFileSync('go', ['run', '.'], {
+        cwd: dir,
+        env,
+        input: JSON.stringify(payload),
+        encoding: 'utf8',
+      }),
+    ) as Record<string, unknown>[];
+
+    const decide = (await import(pathToFileURL(join(dir, 'rule.mts')).href))[manifest.decision];
+    const baseIdentity = { tenant_id: 1, entity_id: 1, id: 1, revision: 'r1' };
+    const grant = {
+      ...baseIdentity,
+      actor: 'fixture',
+      namespace: model.namespace,
+      version: model.version,
+      modelDigest: manifest.modelDigest,
+      ruleVersion: manifest.digest,
+      decision: manifest.decision,
+      expiresUs: max,
+    };
+
+    const toTsSnapshot = (
+      subjectId: number,
+      subject: Record<string, number | boolean>,
+      links: Record<string, LinkedRecord>,
+      collections: Record<string, CollectionPayload>,
+    ) => {
+      const subjectRefs: Record<string, number | null> = {};
+      const tsLinks: Record<string, unknown> = {};
+      for (const [idx, edge] of via.entries()) {
+        const refField = model.objects[d.on]![edge]!;
+        const raw = links[edge];
+        if (raw === null) {
+          subjectRefs[edge] = refField.nullable ? null : idx + 100;
+          tsLinks[edge] = null;
+        } else {
+          const fallbackId = idx + 100;
+          const linkId =
+            typeof raw?.id === 'number' && Number.isSafeInteger(raw.id) && raw.id > 0 ? raw.id : fallbackId;
+          subjectRefs[edge] = linkId;
+          const isShared = 'ref' in refField && model.shared?.includes(refField.ref) === true;
+          tsLinks[edge] = isShared
+            ? { tenant_id: 1, ...raw }
+            : { tenant_id: 1, entity_id: 1, ...raw };
+        }
+      }
+      const tsCollections: Record<string, unknown> = {};
+      for (const [colKey, colVal] of Object.entries(collections)) {
+        if (colVal === null) {
+          tsCollections[colKey] = null;
+        } else {
+          const spec = d.collections?.[colKey];
+          const isShared = spec ? model.shared?.includes(spec.of) === true : false;
+          tsCollections[colKey] = {
+            complete: colVal.complete,
+            items: Array.isArray(colVal.items)
+              ? colVal.items.map((item) =>
+                  isShared ? { tenant_id: 1, ...item } : { tenant_id: 1, entity_id: 1, ...item },
+                )
+              : null,
+          };
+        }
+      }
+      return {
+        subject: { ...baseIdentity, id: subjectId, ...subjectRefs, ...subject },
+        links: tsLinks,
+        collections: tsCollections,
+      };
+    };
+
+    cases.forEach((c, i) => {
+      const sid = c.subjectId ?? 1;
+      const ts = preview(
+        model,
+        manifest.decision,
+        grant,
+        c.nowUs,
+        toTsSnapshot(sid, c.subject, c.links, c.collections),
+        { version: manifest.digest, decide },
+      );
+      const { trace, mode, evidence, ...outcome } = ts as Record<string, unknown>;
+      const context = JSON.stringify(c);
+      assert.deepEqual(
+        results[i],
+        {
+          Next: toGoInput(sid, { ...c.subject, ...(ts.changes ?? {}) }, c.links, c.collections),
+          Decision: outcome,
+        },
+        context,
+      );
+      if (c.expect) assert.deepEqual(outcome, c.expect, context);
+    });
+
+    trajectories.forEach((t, j) => {
+      const sid = t.subjectId ?? 1;
+      const snapshot = toTsSnapshot(sid, t.subject, t.links, t.collections);
+      const baseline = structuredClone(snapshot);
+      const tsSteps = simulate(model, manifest.decision, grant, t.clocksUs, snapshot, {
+        version: manifest.digest,
+        decide,
+      });
+      assert.deepEqual(snapshot, baseline);
+      const normalizedTsSteps = tsSteps.map((s) => {
+        const { trace, mode, evidence, ...decision } = s.decision as Record<string, unknown>;
+        const nextSubject: Record<string, number | boolean> = {};
+        for (const k of Object.keys(t.subject)) {
+          nextSubject[k] = (s.next as Record<string, number | boolean>)[k]!;
+        }
+        return {
+          step: s.step,
+          nowUs: s.nowUs,
+          hypothetical: s.hypothetical,
+          next: toGoInput(sid, nextSubject, t.links, t.collections),
+          decision,
+        };
+      });
+      const goEntry = results[cases.length + j] as { Steps?: unknown[] };
+      const goSteps = goEntry.Steps ?? [];
+      const context = JSON.stringify(t);
+      assert.deepEqual(goSteps, normalizedTsSteps, context);
+      if (t.expectSteps) assert.deepEqual(normalizedTsSteps, t.expectSteps, context);
+    });
+
+    const subjectProjection = (
+      d.select ? d.select[d.on]! : Object.keys(model.objects[d.on]!).sort()
+    ).filter((k) => !via.includes(k));
+
+    reconcileCases.forEach((r, k) => {
+      const goEntry = results[cases.length + trajectories.length + k] as {
+        Reconciliation?: { matched: boolean; drifts?: unknown[] };
+      };
+      const goRec = {
+        matched: goEntry.Reconciliation!.matched,
+        drifts: goEntry.Reconciliation!.drifts ?? [],
+      };
+      const tsRec = reconcile(model, d.on, r.predicted, r.observed, subjectProjection);
+      assert.deepEqual(goRec, { matched: tsRec.matched, drifts: tsRec.drifts }, JSON.stringify(r));
+      if (r.expect) assert.deepEqual(goRec, r.expect, JSON.stringify(r));
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test(
+  'set-complete 1-to-N collections, count/sum aggregations, FK/conflict checks, bounds and Simulate match in TS and Go',
+  { skip },
+  async () => {
+    const sharedLotModel = {
+      namespace: 'inventory',
+      version: 1,
+      objects: {
+        hold: {
+          blocked: { type: 'bool' },
+          expires_us: { type: 'int' },
+        },
+        lot: {
+          hold: { ref: 'hold', nullable: true },
+          pinned_res: { ref: 'reservation', nullable: true },
+          on_hand: { type: 'int' },
+          allocated: { type: 'int' },
+          requested: { type: 'int' },
+          max_lines: { type: 'int' },
+          warehouse_bin: { type: 'text' },
+        },
+        reservation: {
+          lot_id: { ref: 'lot' },
+          qty: { type: 'int' },
+          firm: { type: 'bool' },
+          order_note: { type: 'text' },
+        },
+      },
+      bindings: {
+        lot: {
+          source: 'inventory.lot_v1',
+          scope: 'entity',
+          asOf: 'snapshot_at_us',
+          fields: {
+            hold: 'hold_id',
+            pinned_res: 'pinned_reservation_id',
+            on_hand: 'on_hand_qty',
+            allocated: 'allocated_qty',
+            requested: 'requested_qty',
+            max_lines: 'max_active_lines',
+            warehouse_bin: 'bin_code',
+          },
+        },
+        reservation: {
+          source: 'inventory.reservation_v1',
+          scope: 'entity',
+          asOf: 'captured_at_us',
+          fields: {
+            lot_id: 'lot_id',
+            qty: 'reserved_qty',
+            firm: 'is_firm',
+            order_note: 'note_text',
+          },
+        },
+      },
+      invariants: {
+        lot: {
+          bounds: {
+            allocated: { min: 0, max: 25 },
+          },
+        },
+      },
+      decisions: {
+        allocate_lot: {
+          on: 'lot',
+          via: ['hold', 'pinned_res'],
+          collections: {
+            reservations: { of: 'reservation', via: 'lot_id' },
+          },
+          select: {
+            lot: ['hold', 'pinned_res', 'on_hand', 'allocated', 'requested', 'max_lines'],
+            hold: ['blocked', 'expires_us'],
+            reservation: ['lot_id', 'qty', 'firm'],
+          },
+          answer: {
+            active_lines: { type: 'int' },
+            committed: { type: 'int' },
+            confirmable: { type: 'int' },
+            gap: { type: 'int' },
+          },
+          intents: {
+            commit_lot: { qty: { type: 'int' } },
+          },
+          transitions: {
+            commit_lot: {
+              allocated: { add: 'qty' },
+            },
+          },
+        },
+      },
+    } as const satisfies Model;
+
+    const allocateLotRule = `import { count, sum } from '@jiaxu/modeling';
+export const allocate_lot = ({ subject: s, links: l, collections: c }, nowUs: number) => {
+  if (l.hold !== null && l.hold.blocked && l.hold.expires_us > nowUs) {
+    return { kind: 'deny', code: 'lot_on_hold', reason: 'Active quality hold.' };
+  }
+  if (s.requested <= 0) {
+    return { kind: 'deny', code: 'invalid_request', reason: 'Request must be positive.' };
+  }
+  const activeLines = count(c.reservations);
+  const committed = sum(c.reservations, 'qty');
+  if (activeLines >= s.max_lines) {
+    return { kind: 'deny', code: 'max_lines_reached', reason: 'Reservation line limit reached.' };
+  }
+  const remaining = s.on_hand - committed;
+  if (remaining < s.requested) {
+    if (remaining <= 0) {
+      return {
+        kind: 'answer',
+        value: { active_lines: activeLines, committed: committed, confirmable: 0, gap: s.requested },
+        reason: 'Lot fully committed.',
+      };
+    }
+    const gap = s.requested - remaining;
+    return {
+      kind: 'answer',
+      value: { active_lines: activeLines, committed: committed, confirmable: remaining, gap: gap },
+      reason: 'Partial free capacity.',
+    };
+  }
+  return { kind: 'propose', intent: 'commit_lot', params: { qty: s.requested }, reason: 'Commit from lot.' };
+};`;
+
+    const res = (id: number, qty: number, revision = `res-r${id}`, lot_id = 1, firm = true) => ({
+      id,
+      revision,
+      lot_id,
+      qty,
+      firm,
+    });
+    const baseLot = (on_hand = 30, allocated = 10, requested = 6, max_lines = 4) => ({
+      on_hand,
+      allocated,
+      requested,
+      max_lines,
+    });
+    const noLinks = { hold: null, pinned_res: null };
+
+    const cases: CollectionCase[] = [
+      // Empty complete collection -> count=0, sum=0 -> propose commit_lot
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: { reservations: { complete: true, items: [] } },
+        expect: {
+          kind: 'propose',
+          intent: 'commit_lot',
+          params: { qty: 6 },
+          changes: { allocated: 16 },
+          reason: 'Commit from lot.',
+        },
+      },
+      // Multi-item complete collection leaving enough stock (30 - (8 + 7) = 15 >= 6) -> propose commit_lot
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: { reservations: { complete: true, items: [res(11, 8), res(12, 7)] } },
+        expect: {
+          kind: 'propose',
+          intent: 'commit_lot',
+          params: { qty: 6 },
+          changes: { allocated: 16 },
+          reason: 'Commit from lot.',
+        },
+      },
+      // Multi-item complete collection leaving partial stock (30 - (14 + 12) = 4 < 6) -> gap-aware answer
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: { reservations: { complete: true, items: [res(11, 14), res(12, 12)] } },
+        expect: {
+          kind: 'answer',
+          value: { active_lines: 2, committed: 26, confirmable: 4, gap: 2 },
+          reason: 'Partial free capacity.',
+        },
+      },
+      // count(c.reservations) >= s.max_lines -> deny / max_lines_reached
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 2),
+        links: noLinks,
+        collections: { reservations: { complete: true, items: [res(11, 3), res(12, 4)] } },
+        expect: {
+          kind: 'deny',
+          code: 'max_lines_reached',
+          reason: 'Reservation line limit reached.',
+        },
+      },
+      // Set-completeness gate: complete === false -> need / incomplete_set (both with items and empty)
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: { reservations: { complete: false, items: [res(11, 5)] } },
+        expect: { kind: 'need', code: 'incomplete_set', reason: 'incomplete_set' },
+      },
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: { reservations: { complete: false, items: [] } },
+        expect: { kind: 'need', code: 'incomplete_set', reason: 'incomplete_set' },
+      },
+      // Missing collection or null items -> deny / invalid_reference_shape
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: { reservations: null },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: { reservations: { complete: true, items: null } },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      // Foreign-key mismatch (item.lot_id !== subject.id) -> deny / invalid_reference_shape
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: { reservations: { complete: true, items: [res(11, 5, 'res-r11', 2)] } },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: { reservations: { complete: true, items: [res(11, 5, 'res-r11', 0)] } },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      // Malformed item ID, blank revision or unsafe integer field -> deny / invalid_reference_shape
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: { reservations: { complete: true, items: [res(0, 5)] } },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: { reservations: { complete: true, items: [res(11, 5, '  ')] } },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: { reservations: { complete: true, items: [res(11, 2 ** 53)] } },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      // Duplicate item ID with DIFFERENT revision or field -> need / conflicting_evidence
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: {
+          reservations: { complete: true, items: [res(11, 5, 'res-r1'), res(11, 5, 'res-r2')] },
+        },
+        expect: { kind: 'need', code: 'conflicting_evidence', reason: 'conflicting_evidence' },
+      },
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: {
+          reservations: { complete: true, items: [res(11, 5, 'res-r1'), res(11, 7, 'res-r1')] },
+        },
+        expect: { kind: 'need', code: 'conflicting_evidence', reason: 'conflicting_evidence' },
+      },
+      // Duplicate item ID with IDENTICAL fields in the same collection -> deny / invalid_reference_shape
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: {
+          reservations: { complete: true, items: [res(11, 5, 'res-r1'), res(11, 5, 'res-r1')] },
+        },
+        expect: { kind: 'deny', code: 'invalid_reference_shape', reason: 'invalid_reference_shape' },
+      },
+      // Same-ID witness across links.pinned_res and collections.reservations: consistent succeeds, conflicting refuses
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: { hold: null, pinned_res: res(11, 5, 'res-r1') },
+        collections: { reservations: { complete: true, items: [res(11, 5, 'res-r1')] } },
+        expect: {
+          kind: 'propose',
+          intent: 'commit_lot',
+          params: { qty: 6 },
+          changes: { allocated: 16 },
+          reason: 'Commit from lot.',
+        },
+      },
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: { hold: null, pinned_res: res(11, 5, 'res-r1') },
+        collections: { reservations: { complete: true, items: [res(11, 5, 'res-r2')] } },
+        expect: { kind: 'need', code: 'conflicting_evidence', reason: 'conflicting_evidence' },
+      },
+      // Safe-overflow in sum(c.reservations, 'qty'): BOTH final overflow and intermediate partial overflow -> deny / invalid_result!
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: { reservations: { complete: true, items: [res(11, max), res(12, 10)] } },
+        expect: { kind: 'deny', code: 'invalid_result', reason: 'invalid_result' },
+      },
+      {
+        nowUs: 500,
+        subject: baseLot(30, 10, 6, 4),
+        links: noLinks,
+        collections: {
+          reservations: { complete: true, items: [res(11, max), res(12, 2), res(13, -2)] },
+        },
+        expect: { kind: 'deny', code: 'invalid_result', reason: 'invalid_result' },
+      },
+      // Exact MAX_SAFE_INTEGER boundary in sum() succeeds cleanly without overflow!
+      {
+        nowUs: 500,
+        subject: baseLot(max, 10, 5, 4),
+        links: noLinks,
+        collections: {
+          reservations: { complete: true, items: [res(11, max - 10), res(12, 5)] },
+        },
+        expect: {
+          kind: 'propose',
+          intent: 'commit_lot',
+          params: { qty: 5 },
+          changes: { allocated: 15 },
+          reason: 'Commit from lot.',
+        },
+      },
+      // Post-state bounds.allocated.max = 25 enforced on propose -> deny / invariant_violated
+      {
+        nowUs: 500,
+        subject: baseLot(30, 20, 6, 4),
+        links: noLinks,
+        collections: { reservations: { complete: true, items: [res(11, 5)] } },
+        expect: { kind: 'deny', code: 'invariant_violated', reason: 'invariant_violated' },
+      },
+    ];
+
+    const frozenCols = { reservations: { complete: true, items: [res(11, 4), res(12, 3)] } };
+    const frozenLinks = { hold: { id: 50, revision: 'h1', blocked: false, expires_us: 1_000 }, pinned_res: null };
+
+    const trajectories: CollectionTrajectoryCase[] = [
+      // Multi-step Simulate preserves both Links and Collections untouched while advancing allocated: 10 -> 18 -> 26 (> 25 halts!)
+      {
+        clocksUs: [100, 200, 300],
+        subject: baseLot(40, 10, 8, 5),
+        links: frozenLinks,
+        collections: frozenCols,
+        expectSteps: [
+          {
+            step: 0,
+            nowUs: 100,
+            hypothetical: false,
+            next: {
+              id: 1,
+              on_hand: 40,
+              allocated: 18,
+              requested: 8,
+              max_lines: 5,
+              links: frozenLinks,
+              collections: frozenCols,
+            },
+            decision: {
+              kind: 'propose',
+              intent: 'commit_lot',
+              params: { qty: 8 },
+              changes: { allocated: 18 },
+              reason: 'Commit from lot.',
+            },
+          },
+          {
+            step: 1,
+            nowUs: 200,
+            hypothetical: true,
+            next: {
+              id: 1,
+              on_hand: 40,
+              allocated: 18,
+              requested: 8,
+              max_lines: 5,
+              links: frozenLinks,
+              collections: frozenCols,
+            },
+            decision: {
+              kind: 'deny',
+              code: 'invariant_violated',
+              reason: 'invariant_violated',
+            },
+          },
+        ],
+      },
+    ];
+
+    const reconcileCases: ReconcileCase[] = [
+      {
+        predicted: baseLot(40, 18, 8, 5),
+        observed: baseLot(38, 18, 8, 5),
+        links: frozenLinks,
+        expect: {
+          matched: false,
+          drifts: [{ field: 'on_hand', predicted: 40, observed: 38, delta: -2 }],
+        },
+      },
+    ];
+
+    await compareCollections(
+      sharedLotModel,
+      allocateLotRule,
+      'allocate_lot',
+      cases,
+      trajectories,
+      reconcileCases,
+    );
+  },
+);

@@ -7,17 +7,37 @@ export type Primitive = Readonly<{
 export type Field = Primitive | Readonly<{ ref: string; nullable?: true; entityField?: string }>;
 type Shape = Readonly<Record<string, Primitive>>;
 export type Transition = string | Readonly<{ add: string }> | Readonly<{ sub: string }>;
+export type Bound = Readonly<{
+  min?: number;
+  max?: number;
+}>;
 export type Invariants = Readonly<{
   nonNegative?: readonly string[];
   conserve?: readonly (readonly string[])[];
+  bounds?: Readonly<Record<string, Bound>>;
 }>;
 export type Need = Readonly<{
   missing: readonly string[];
   suppliedBy: string;
 }>;
+export type CollectionSpec = Readonly<{
+  of: string;
+  via: string;
+}>;
+export type Collection<T> = Readonly<{
+  complete: boolean;
+  items: readonly T[];
+}>;
+export type SourceBinding = Readonly<{
+  source: string;
+  scope: 'entity' | 'tenant';
+  asOf: string;
+  fields: Readonly<Record<string, string>>;
+}>;
 export type Definition = Readonly<{
   on: string;
   via?: readonly string[];
+  collections?: Readonly<Record<string, CollectionSpec>>;
   select?: Readonly<Record<string, readonly string[]>>;
   answer?: Shape;
   intents?: Readonly<Record<string, Shape>>;
@@ -31,6 +51,7 @@ export type Model = Readonly<{
   version: number;
   shared?: readonly string[];
   objects: Readonly<Record<string, Readonly<Record<string, Field>>>>;
+  bindings?: Readonly<Record<string, SourceBinding>>;
   invariants?: Readonly<Record<string, Invariants>>;
   decisions: Readonly<Record<string, Definition>>;
 }>;
@@ -68,17 +89,34 @@ type View<M extends Model, K extends Key<M>, O extends keyof M['objects']> = M['
   : Row<M, O>;
 type Link<M extends Model, K extends Key<M>, P extends string> = M['objects'][Target<M, K>][P &
   keyof M['objects'][Target<M, K>]];
+type CollectionsFact<M extends Model, K extends Key<M>> = Definition extends M['decisions'][K]
+  ? {
+      readonly collections?: Readonly<
+        Record<string, Collection<View<M, K, keyof M['objects']>>>
+      >;
+    }
+  : M['decisions'][K] extends {
+        collections: infer C extends Readonly<Record<string, CollectionSpec>>;
+      }
+    ? {
+        readonly collections: {
+          readonly [P in keyof C]: Collection<View<M, K, C[P]['of'] & keyof M['objects']>>;
+        };
+      }
+    : {};
 // Keep the subject and its links together when the host has not yet narrowed a decision key.
 export type Facts<M extends Model, K extends Key<M>> =
   K extends Key<M>
-    ? Readonly<{
-        subject: View<M, K, Target<M, K>>;
-        links: {
-          readonly [P in Via<M['decisions'][K]>]:
-            | View<M, K, Ref<Link<M, K, P>> & keyof M['objects']>
-            | Nullable<Link<M, K, P>>;
-        };
-      }>
+    ? Readonly<
+        {
+          subject: View<M, K, Target<M, K>>;
+          links: {
+            readonly [P in Via<M['decisions'][K]>]:
+              | View<M, K, Ref<Link<M, K, P>> & keyof M['objects']>
+              | Nullable<Link<M, K, P>>;
+          };
+        } & CollectionsFact<M, K>
+      >
     : never;
 
 type Proposal<I> = {
@@ -100,6 +138,32 @@ export type Rule<M extends Model, K extends Key<M>> = (
   facts: Facts<M, K>,
   nowUs: number,
 ) => Decision<M['decisions'][K]>;
+
+type IntField<T> = string extends keyof T
+  ? string
+  : { [K in keyof T & string]: [T[K]] extends [number] ? K : never }[keyof T & string];
+
+export const UNSAFE_SUM_CODE = 'praxis_unsafe_sum';
+
+export function count(collection: Readonly<{ items: readonly unknown[] }>): number {
+  return collection.items.length;
+}
+
+export function sum<T extends Readonly<Record<string, unknown>>>(
+  collection: Readonly<{ items: readonly T[] }>,
+  field: IntField<T>,
+): number {
+  let total = 0;
+  for (const item of collection.items) {
+    total = total + (item[field] as number);
+    if (!Number.isSafeInteger(total)) {
+      const err = new RangeError('Collection sum exceeded IEEE 754 safe integer range');
+      (err as RangeError & { code?: string }).code = UNSAFE_SUM_CODE;
+      throw err;
+    }
+  }
+  return total === 0 ? 0 : total;
+}
 
 // Scope columns retain their identity constraints even if the projection
 // omits the reference that established those constraints.
@@ -128,7 +192,7 @@ export function validText(v: unknown): v is string {
 export function isIdentifier(s: unknown): s is string {
   return typeof s === 'string' && /^[a-z][a-z0-9_]*$/.test(s) && !['constructor', 'prototype'].includes(s);
 }
-function isMissingFact(s: unknown): s is string {
+export function isDottedPath(s: unknown): s is string {
   return typeof s === 'string' && s.split('.').every(isIdentifier);
 }
 function identifier(s: unknown): asserts s is string {
@@ -163,7 +227,7 @@ function names(input: unknown): asserts input is string[] {
     throw Error('Expected unique identifiers');
 }
 function checkInvariants(inv: unknown, fields: Record<string, unknown>, projection?: unknown) {
-  if (!object(inv) || !subset(inv, ['nonNegative', 'conserve']) || !Object.keys(inv).length)
+  if (!object(inv) || !subset(inv, ['nonNegative', 'conserve', 'bounds']) || !Object.keys(inv).length)
     throw Error('Invalid invariants');
   const checkField = (k: string) => {
     const f = Object.hasOwn(fields, k) ? fields[k] : undefined;
@@ -189,6 +253,43 @@ function checkInvariants(inv: unknown, fields: Record<string, unknown>, projecti
       for (const k of group) checkField(k);
     }
   }
+  if ('bounds' in inv) {
+    if (!object(inv.bounds) || !Object.keys(inv.bounds).length) throw Error('Expected field bounds');
+    for (const [k, b] of Object.entries(inv.bounds)) {
+      identifier(k);
+      checkField(k);
+      if (!object(b) || !subset(b, ['min', 'max']) || (!('min' in b) && !('max' in b)))
+        throw Error('Invalid bound for field: ' + k);
+      if ('min' in b && !Number.isSafeInteger(b.min)) throw Error('Invalid min bound for field: ' + k);
+      if ('max' in b && !Number.isSafeInteger(b.max)) throw Error('Invalid max bound for field: ' + k);
+      if ('min' in b && 'max' in b && (b.min as number) > (b.max as number))
+        throw Error('Incompatible bounds for field: ' + k);
+    }
+  }
+}
+function mergeBounds(
+  a?: Readonly<Record<string, Bound>>,
+  b?: Readonly<Record<string, Bound>>,
+): Readonly<Record<string, Bound>> | undefined {
+  if (!a && !b) return undefined;
+  const keys = [...new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})])].sort();
+  if (!keys.length) return undefined;
+  const merged: Record<string, Bound> = {};
+  for (const k of keys) {
+    const ba = a?.[k];
+    const bb = b?.[k];
+    const min =
+      ba?.min !== undefined && bb?.min !== undefined ? Math.max(ba.min, bb.min) : (ba?.min ?? bb?.min);
+    const max =
+      ba?.max !== undefined && bb?.max !== undefined ? Math.min(ba.max, bb.max) : (ba?.max ?? bb?.max);
+    if (min !== undefined && max !== undefined && min > max)
+      throw Error('Incompatible bounds for field: ' + k);
+    merged[k] = {
+      ...(min !== undefined ? { min: min === 0 ? 0 : min } : {}),
+      ...(max !== undefined ? { max: max === 0 ? 0 : max } : {}),
+    };
+  }
+  return merged;
 }
 export function effectiveInvariants(model: Model, d: Definition): Invariants | undefined {
   const obj = model.invariants?.[d.on];
@@ -196,10 +297,12 @@ export function effectiveInvariants(model: Model, d: Definition): Invariants | u
   if (!obj && !dec) return undefined;
   const nonNegative = [...new Set([...(obj?.nonNegative ?? []), ...(dec?.nonNegative ?? [])])];
   const conserve = [...(obj?.conserve ?? []), ...(dec?.conserve ?? [])];
-  if (!nonNegative.length && !conserve.length) return undefined;
+  const bounds = mergeBounds(obj?.bounds, dec?.bounds);
+  if (!nonNegative.length && !conserve.length && !bounds) return undefined;
   return {
     ...(nonNegative.length ? { nonNegative } : {}),
     ...(conserve.length ? { conserve } : {}),
+    ...(bounds ? { bounds } : {}),
   };
 }
 function checkDecision(
@@ -209,22 +312,57 @@ function checkDecision(
 ) {
   if (
     !object(d) ||
-    !subset(d, ['on', 'via', 'select', 'answer', 'intents', 'transitions', 'invariants', 'needs']) ||
+    !subset(d, [
+      'on',
+      'via',
+      'collections',
+      'select',
+      'answer',
+      'intents',
+      'transitions',
+      'invariants',
+      'needs',
+    ]) ||
     !isIdentifier(d.on)
   )
     throw Error('Invalid decision');
   const fields = objects[d.on];
   if (!object(fields)) throw Error('Unknown subject');
   const visible = new Set([d.on]);
-  const required = new Set<string>();
+  const requiredByType = new Map<string, Set<string>>();
+  const requireField = (type: string, key: string) => {
+    let set = requiredByType.get(type);
+    if (!set) {
+      set = new Set<string>();
+      requiredByType.set(type, set);
+    }
+    set.add(key);
+  };
   if ('via' in d) {
     names(d.via);
     for (const edge of d.via) {
       const f = fields[edge];
       if (!field(f) || !('ref' in f)) throw Error('Expected reference: ' + d.on + '.' + edge);
       visible.add(f.ref);
-      required.add(edge);
-      if (f.entityField) required.add(f.entityField);
+      requireField(d.on, edge);
+      if (f.entityField) requireField(d.on, f.entityField);
+    }
+  }
+  if ('collections' in d) {
+    if (!object(d.collections) || !Object.keys(d.collections).length)
+      throw Error('Expected named collections');
+    for (const [colName, spec] of Object.entries(d.collections)) {
+      identifier(colName);
+      if (!object(spec) || !exact(spec, ['of', 'via']) || !isIdentifier(spec.of) || !isIdentifier(spec.via))
+        throw Error('Invalid collection: ' + colName);
+      const itemFields = objects[spec.of];
+      if (!object(itemFields)) throw Error('Unknown collection object: ' + spec.of);
+      const backRef = itemFields[spec.via];
+      if (!field(backRef) || !('ref' in backRef) || backRef.ref !== d.on)
+        throw Error('Expected reference to ' + d.on + ': ' + spec.of + '.' + spec.via);
+      visible.add(spec.of);
+      requireField(spec.of, spec.via);
+      if (backRef.entityField) requireField(spec.of, backRef.entityField);
     }
   }
   if ('select' in d) {
@@ -233,10 +371,11 @@ function checkDecision(
     for (const [type, keys] of Object.entries(d.select)) {
       names(keys);
       const all = objects[type];
+      const req = requiredByType.get(type);
       if (
         !object(all) ||
         keys.some((k) => !Object.hasOwn(all, k)) ||
-        (type === d.on && [...required].some((k) => !keys.includes(k)))
+        (req && [...req].some((k) => !keys.includes(k)))
       )
         throw Error('Invalid projection: ' + type);
       for (const k of keys) {
@@ -289,7 +428,15 @@ function checkDecision(
     if (objectInvariants && Object.hasOwn(objectInvariants, d.on))
       checkInvariants(objectInvariants[d.on], fields, projection);
   }
-  if ('invariants' in d) checkInvariants(d.invariants, fields, projection);
+  if ('invariants' in d) {
+    checkInvariants(d.invariants, fields, projection);
+    if (objectInvariants && Object.hasOwn(objectInvariants, d.on)) {
+      mergeBounds(
+        (objectInvariants[d.on] as Invariants).bounds,
+        (d.invariants as Invariants).bounds,
+      );
+    }
+  }
   if ('needs' in d) {
     if (!object(d.needs) || !Object.keys(d.needs).length) throw Error('Expected declared needs');
     for (const [code, spec] of Object.entries(d.needs)) {
@@ -301,7 +448,7 @@ function checkDecision(
         !spec.suppliedBy.trim() ||
         !Array.isArray(spec.missing) ||
         !spec.missing.length ||
-        !spec.missing.every(isMissingFact) ||
+        !spec.missing.every(isDottedPath) ||
         new Set(spec.missing).size !== spec.missing.length
       )
         throw Error('Invalid need declaration: ' + code);
@@ -312,7 +459,7 @@ function checkDecision(
 export function validate(value: unknown): asserts value is Model {
   if (
     !object(value) ||
-    !subset(value, ['namespace', 'version', 'objects', 'decisions', 'shared', 'invariants']) ||
+    !subset(value, ['namespace', 'version', 'objects', 'decisions', 'shared', 'bindings', 'invariants']) ||
     !object(value.objects) ||
     !object(value.decisions) ||
     !Object.keys(value.objects).length
@@ -339,6 +486,27 @@ export function validate(value: unknown): asserts value is Model {
         const target = fields[f.entityField];
         if (shared.includes(f.ref) || !object(target) || !exact(target, ['type']) || target.type !== 'int')
           throw Error('Expected a required entity field for ' + key);
+      }
+    }
+  }
+  if ('bindings' in value) {
+    if (!object(value.bindings) || !Object.keys(value.bindings).length)
+      throw Error('Expected object bindings');
+    for (const [type, b] of Object.entries(value.bindings)) {
+      if (!Object.hasOwn(value.objects, type)) throw Error('Unknown bound object: ' + type);
+      if (!object(b) || !exact(b, ['source', 'scope', 'asOf', 'fields']))
+        throw Error('Invalid source binding: ' + type);
+      const expectedScope = shared.includes(type) ? 'tenant' : 'entity';
+      if (b.scope !== expectedScope)
+        throw Error('Binding scope mismatch for ' + type + ': expected ' + expectedScope);
+      if (!isDottedPath(b.source)) throw Error('Invalid binding source for ' + type);
+      if (!isDottedPath(b.asOf)) throw Error('Invalid binding asOf for ' + type);
+      const declaredFields = value.objects[type] as Record<string, unknown>;
+      if (!object(b.fields) || !exact(b.fields, Object.keys(declaredFields)))
+        throw Error('Binding fields must cover every declared field of ' + type);
+      for (const [fieldKey, sourcePath] of Object.entries(b.fields)) {
+        if (!isDottedPath(sourcePath))
+          throw Error('Invalid binding field path: ' + type + '.' + fieldKey);
       }
     }
   }

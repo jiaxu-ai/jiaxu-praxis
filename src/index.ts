@@ -1,4 +1,7 @@
 export type {
+  Bound,
+  Collection,
+  CollectionSpec,
   Decision,
   Definition,
   Facts,
@@ -12,10 +15,11 @@ export type {
   Row,
   Rule,
   Scope,
+  SourceBinding,
   Transition,
 } from './model.js';
-export { effectiveInvariants, entityFields, modelDigest, validate } from './model.js';
-export { preview, simulate, reconcile, describe, instantToUs, normalizeRow } from './runtime.js';
+export { count, digestOf, effectiveInvariants, entityFields, modelDigest, sum, validate } from './model.js';
+export { preview, simulate, reconcile, describe, instantToUs, normalizeRow, projectBoundRow } from './runtime.js';
 export type {
   Binding,
   Grant,

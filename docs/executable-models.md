@@ -43,7 +43,11 @@ A model can declare post-state invariants per object (`invariants: { bin: ... }`
 
 ```ts
 invariants: {
-  bin: { nonNegative: ['free', 'reserved'], conserve: [['free', 'reserved']] },
+  bin: {
+    nonNegative: ['free', 'reserved'],
+    conserve: [['free', 'reserved']],
+    bounds: { reserved: { min: 0, max: 500 } },
+  },
 },
 decisions: {
   allocate: {
@@ -56,9 +60,36 @@ decisions: {
 }
 ```
 
-- **Post-state invariants**: Every `propose` transition evaluates `add`/`sub` in safe-integer arithmetic (refusing overflow beyond `±(2^53 - 1)` with `deny` / `invalid_result`), checks `nonNegative` (`after[f] >= 0`), and checks `conserve` (`sum_before === sum_after` in exact integer arithmetic). If any invariant fails—including a transition accidentally mapped to a non-conserving parameter—both `preview()` and Go `Decide` / `Step` refuse with `deny` and code `invariant_violated`, omitting `changes` and leaving the input copy untouched.
+- **Post-state invariants**: Every `propose` transition evaluates `add`/`sub` in safe-integer arithmetic (refusing overflow beyond `±(2^53 - 1)` with `deny` / `invalid_result`), checks `nonNegative` (`after[f] >= 0`), checks `conserve` (`sum_before === sum_after` in exact integer arithmetic), and checks `bounds` (`min <= after[f] <= max`). Object-level and decision-level `bounds` merge automatically to the tighter range (`Math.max(objMin, decMin)` and `Math.min(objMax, decMax)`), rejecting contradictory bounds at compile time. If any invariant fails—including a transition accidentally mapped to a non-conserving parameter or exceeding a range bound—both `preview()` and Go `Decide` / `Step` refuse with `deny` and code `invariant_violated`, omitting `changes` and leaving the input copy untouched.
 - **Structured `needs`**: When `needs` is declared on a decision, TypeScript and Go restrict `need` codes to the declared keys and automatically attach `missing` and `suppliedBy` to returned `need` outcomes. Decisions without `needs` retain open `need` codes.
 - **Confirmable-plus-gap `answer`**: Multi-field `answer` shapes carry integer, boolean and literal text fields in both TypeScript and Go, including local `const` arithmetic inside guard blocks.
+
+## Set-complete 1-to-N collections and authoritative source bindings
+
+When a decision depends on competing child records (such as active reservations against a shared lot), declare `collections` on the decision alongside optional `bindings` mapping declared object fields to existing authoritative host views:
+
+```ts
+bindings: {
+  lot: {
+    source: 'inventory.lot_balance_v1',
+    scope: 'entity',
+    asOf: 'snapshot_at_us',
+    fields: { on_hand: 'on_hand_qty', allocated: 'allocated_qty', requested: 'request_qty' },
+  },
+},
+decisions: {
+  allocate_lot: {
+    on: 'lot',
+    collections: { reservations: { of: 'reservation', via: 'lot_id' } },
+    select: { lot: ['on_hand', 'allocated', 'requested'], reservation: ['lot_id', 'qty'] },
+    // ...
+  },
+}
+```
+
+- **Set-completeness gate**: Each collection input carries `{ complete: boolean, items: [...] }`. Before calling the rule, both `preview()` and Go `Decide` validate every item's identity, revision, projected fields, back-reference (`item[via] === subject.id`, refusing mismatches with `deny` / `invalid_reference_shape`) and cross-evidence consistency (`need` / `conflicting_evidence`). If any declared collection has `complete: false` (for example a truncated or paginated query), evaluation stops immediately with `need` and code `incomplete_set`. Validated collection items are recorded in `preview()`'s `evidence` list and preserved read-only across `simulate` and `policy.Simulate`.
+- **Pure aggregations (`count`, `sum`)**: Rules import `count` and `sum` from `@jiaxu/modeling` and bind `const lines = count(c.reservations)` or `const committed = sum(c.reservations, 'qty')`. Both TypeScript `preview()` and zero-import Go evaluate `sum` step by step and refuse any partial or final sum outside `±(2^53 - 1)` with `deny` / `invalid_result`.
+- **Authoritative source bindings (`bindings`, `projectBoundRow`)**: `model.bindings` maps 100% of a bound object's declared fields to dotted host column or payload paths (`entity` scope by default, `tenant` for `shared` objects). `describe()` and `compileGo`'s `manifest` surface `bindingsDigest` and projection-narrowed `bindings` for participating types, and `projectBoundRow(model, objectName, rawRow, decisionKey?)` projects raw host rows directly into normalized `Row` snapshots.
 
 ## Build for a Go host
 
@@ -78,8 +109,8 @@ The manifest binds the model digest, exact rule source, emitted program before f
 
 ## Supported subset
 
-- Multi-object models (including `shared` objects), explicit `select` projections, optional `via` read-only linked objects (required or nullable), and projected non-null integer or boolean business fields. Unprojected text, date, instant or reference fields on participating objects may be withheld via `select`, and `[]` projects a linked object to its `ID` and `Revision` alone.
-- A named exported arrow function taking `({ subject: s }, nowUs)` or `({ subject: s, links: l }, nowUs)`. Use integer constants, integer comparisons, boolean operations, nullable link guards (`l.review === null`, `l.review !== null`), guard returns and a final literal result. Nullable links must be narrowed for `null` before reading `l.<link>.<field>` (including short-circuit `&&` and `||` guards). Bind each addition or subtraction to a separate constant. Avoid calls, nested arithmetic, loops, mutation and implicit conversions.
+- Multi-object models (including `shared` objects), explicit `select` projections, optional `via` read-only linked objects (required or nullable), optional `collections` 1-to-N child sets (emitting `ID` and `Collections` on `Input`), and projected non-null integer or boolean business fields. Unprojected text, date, instant or reference fields on participating objects may be withheld via `select`, and `[]` projects a linked object to its `ID` and `Revision` alone.
+- A named exported arrow function taking `({ subject: s, links?: l, collections?: c }, nowUs)` (optionally preceded by `import { count, sum } from '@jiaxu/modeling'`). Use integer constants, `count(c.<collection>)`, `sum(c.<collection>, '<intField>')`, integer comparisons, boolean operations, nullable link guards (`l.review === null`, `l.review !== null`), guard returns and a final literal result. Nullable links must be narrowed for `null` before reading `l.<link>.<field>` (including short-circuit `&&` and `||` guards). Bind each addition, subtraction or collection aggregation to a separate constant. Avoid arbitrary calls, nested arithmetic, loops, mutation and implicit conversions.
 - Only declared results are accepted. Proposal parameters exclude text in this target.
 - Go evaluates every addition, subtraction and comparison as an IEEE 754 double, step by step, exactly as JavaScript evaluates the TS rule. Both sides therefore reach the same decision for every input, including intermediates beyond 2^53. Like `preview()`, Go refuses an unsafe clock with `not_authorized`, an unsafe integer subject input with `invalid_subject_shape`, a missing required link with `missing_reference` (`need`), a malformed link `ID`, `Revision` or integer field with `invalid_reference_shape`, conflicting snapshots of the same linked record with `conflicting_evidence` (`need`), and an unsafe integer result with `invalid_result`. Values that large do not occur in real counts or timestamps. A rule that relies on them is wrong in both languages alike.
 - The file declares `package policy`. Put each decision in its own Go package.
