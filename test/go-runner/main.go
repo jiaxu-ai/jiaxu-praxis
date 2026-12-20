@@ -33,12 +33,32 @@ func main() {
 			out[i].Reconciliation = &r
 		} else if c.ClocksUs != nil {
 			baseline := c.Subject
+			beforeJSON, err := json.Marshal(c.Subject)
+			if err != nil {
+				panic(err)
+			}
 			out[i].Steps = policy.Simulate(c.Subject, c.ClocksUs)
-			if c.Subject != baseline {
+			afterJSON, err := json.Marshal(c.Subject)
+			if err != nil {
+				panic(err)
+			}
+			if c.Subject != baseline || string(beforeJSON) != string(afterJSON) {
 				panic("baseline mutated")
 			}
 		} else {
+			baseline := c.Subject
+			beforeJSON, err := json.Marshal(c.Subject)
+			if err != nil {
+				panic(err)
+			}
 			out[i].Next, out[i].Decision = policy.Step(c.Subject, c.NowUs)
+			afterJSON, err := json.Marshal(c.Subject)
+			if err != nil {
+				panic(err)
+			}
+			if c.Subject != baseline || string(beforeJSON) != string(afterJSON) {
+				panic("baseline mutated")
+			}
 		}
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {

@@ -4,11 +4,13 @@ import { createHash } from 'node:crypto';
 import { stripTypeScriptTypes } from 'node:module';
 import { parse, type AnyNode as Node } from 'acorn';
 import {
+  digestOf,
   effectiveInvariants,
   entityFields,
   modelDigest,
   type Definition,
   type Primitive,
+  type SourceBinding,
 } from '@jiaxu/modeling';
 import { readModel } from '@jiaxu/modeling/compiler';
 
@@ -31,6 +33,19 @@ type LinkMeta = {
   nullable: boolean;
   entityField?: string;
   fields: Map<string, Term>;
+  goFields: Map<string, string>;
+};
+type CollectionMeta = {
+  key: string;
+  goName: string;
+  colStructName: string;
+  itemStructName: string;
+  itemType: string;
+  viaField: string;
+  viaGo: string;
+  entityField?: string;
+  intFields: Map<string, string>;
+  goFields: Map<string, string>;
 };
 
 const fail = (message: string): never => {
@@ -101,13 +116,25 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
   const subjectScopes = entityFields(allSubjectFields);
   const via = d.via ?? [];
   const viaSet = new Set(via);
+  const collections = d.collections ?? {};
+  const collectionKeys = Object.keys(collections).sort();
+  const hasCollections = collectionKeys.length > 0;
   const projectedSubjectKeys = d.select ? d.select[d.on]! : Object.keys(allSubjectFields);
 
   const types = new Map<string, Term>();
   const subjectFieldsMeta: { key: string; goName: string; kind: 'int' | 'bool' }[] = [];
   const declarations: string[] = [];
-  const used = new Set<string>(via.length > 0 ? ['Links'] : []);
+  const used = new Set<string>([
+    ...(via.length > 0 ? ['Links'] : []),
+    ...(hasCollections ? ['ID', 'Collections'] : []),
+  ]);
   const subjectChecks: string[] = [];
+
+  if (hasCollections) {
+    declarations.push('ID int64 `json:"id"`');
+    subjectChecks.push('!safeInt(s.ID)', 's.ID <= 0');
+    types.set('id', { kind: 'int', go: 'float64(s.ID)' });
+  }
 
   for (const k of projectedSubjectKeys) {
     if (viaSet.has(k)) continue;
@@ -128,6 +155,9 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
   }
   if (via.length > 0) {
     declarations.push('Links Links `json:"links"`');
+  }
+  if (hasCollections) {
+    declarations.push('Collections Collections `json:"collections"`');
   }
 
   const linksMeta = new Map<string, LinkMeta>();
@@ -157,6 +187,7 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
       ['id', { kind: 'int', go: 'float64(' + accessPrefix + '.ID)' }],
       ['revision', { kind: 'text', go: accessPrefix + '.Revision' }],
     ]);
+    const goFields = new Map<string, string>();
     const linkChecks: string[] = [
       '!safeInt(' + accessPrefix + '.ID)',
       accessPrefix + '.ID <= 0',
@@ -166,9 +197,19 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
     for (const tk of projectedTargetKeys) {
       const tf = allTargetFields[tk]!;
       const tGo = name(tk);
+      if (hasCollections && 'ref' in tf && !tf.nullable && tf.ref === d.on && !usedTargetFields.has(tGo)) {
+        usedTargetFields.add(tGo);
+        goFields.set(tk, tGo);
+        const access = accessPrefix + '.' + tGo;
+        fieldTerms.set(tk, { kind: 'int', go: 'float64(' + access + ')' });
+        structFields.push(tGo + ' int64 `json:"' + tk + '"`');
+        linkChecks.push('!safeInt(' + access + ')', access + ' <= 0');
+        continue;
+      }
       if (!('type' in tf) || tf.nullable || (tf.type !== 'int' && tf.type !== 'bool') || usedTargetFields.has(tGo))
         throw Error('Expected unique non-null integer or boolean input: ' + targetType + '.' + tk);
       usedTargetFields.add(tGo);
+      goFields.set(tk, tGo);
       const access = accessPrefix + '.' + tGo;
       fieldTerms.set(tk, { kind: tf.type, go: tf.type === 'int' ? 'float64(' + access + ')' : access });
       structFields.push(tGo + ' ' + (tf.type === 'bool' ? 'bool' : 'int64') + ' `json:"' + tk + '"`');
@@ -245,15 +286,213 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
       nullable,
       ...(refField.entityField ? { entityField: refField.entityField } : {}),
       fields: fieldTerms,
+      goFields,
     });
   }
 
-  const body = parse(stripTypeScriptTypes(rule), { ecmaVersion: 'latest', sourceType: 'module' }).body.filter(
+  const collectionsMeta = new Map<string, CollectionMeta>();
+  const usedCollectionNames = new Set<string>();
+  const collectionsStructFields: string[] = [];
+  const collectionStructDecls: string[] = [];
+  const collectionValidationStatements: string[] = [];
+
+  if (hasCollections) {
+    usesNeedRefuse = true;
+    const nilChecks: string[] = [];
+    const itemValidationBlocks: string[] = [];
+    const completenessChecks: string[] = [];
+
+    for (const colKey of collectionKeys) {
+      const spec = collections[colKey]!;
+      const itemType = spec.of;
+      const viaField = spec.via;
+      const colGo = name(colKey);
+      if (usedCollectionNames.has(colGo)) throw Error('Expected unique collection input: ' + colKey);
+      usedCollectionNames.add(colGo);
+      const colStructName = colGo + 'Collection';
+      const itemStructName = colGo + 'Item';
+      const allItemFields = model.objects[itemType]!;
+      const backRef = allItemFields[viaField]!;
+      if (!('ref' in backRef) || backRef.ref !== d.on)
+        return fail('expected collection reference back to ' + d.on + ': ' + itemType + '.' + viaField);
+      const itemScopes = entityFields(allItemFields);
+      const projectedItemKeys = d.select ? d.select[itemType]! : Object.keys(allItemFields);
+
+      const itemStructFields: string[] = ['ID int64 `json:"id"`', 'Revision string `json:"revision"`'];
+      const usedItemFields = new Set<string>(['ID', 'Revision']);
+      const intFields = new Map<string, string>();
+      const goFields = new Map<string, string>();
+      const itemChecks: string[] = [
+        '!safeInt(item.ID)',
+        'item.ID <= 0',
+        '!validRevision(item.Revision)',
+      ];
+      const viaGo = name(viaField);
+
+      for (const ik of projectedItemKeys) {
+        const tf = allItemFields[ik]!;
+        const iGo = name(ik);
+        if (usedItemFields.has(iGo))
+          throw Error('Expected unique collection item field: ' + itemType + '.' + ik);
+        if (ik === viaField) {
+          usedItemFields.add(iGo);
+          goFields.set(ik, iGo);
+          itemStructFields.push(iGo + ' int64 `json:"' + ik + '"`');
+          itemChecks.push('item.' + iGo + ' != s.ID');
+          continue;
+        }
+        if ('ref' in tf && !tf.nullable && tf.ref === d.on) {
+          usedItemFields.add(iGo);
+          goFields.set(ik, iGo);
+          itemStructFields.push(iGo + ' int64 `json:"' + ik + '"`');
+          itemChecks.push('!safeInt(item.' + iGo + ')', 'item.' + iGo + ' <= 0');
+          continue;
+        }
+        if (!('type' in tf) || tf.nullable || (tf.type !== 'int' && tf.type !== 'bool'))
+          throw Error('Expected unique non-null integer or boolean input: ' + itemType + '.' + ik);
+        usedItemFields.add(iGo);
+        goFields.set(ik, iGo);
+        itemStructFields.push(iGo + ' ' + (tf.type === 'bool' ? 'bool' : 'int64') + ' `json:"' + ik + '"`');
+        if (tf.type === 'int') {
+          intFields.set(ik, iGo);
+          itemChecks.push('!safeInt(item.' + iGo + ')');
+          if (itemScopes.has(ik)) itemChecks.push('item.' + iGo + ' <= 0');
+        }
+      }
+
+      collectionsStructFields.push(colGo + ' *' + colStructName + ' `json:"' + colKey + '"`');
+      collectionStructDecls.push(
+        'type ' + colStructName + ' struct {',
+        'Complete bool `json:"complete"`',
+        'Items []' + itemStructName + ' `json:"items"`',
+        '}',
+        'type ' + itemStructName + ' struct {',
+        ...itemStructFields,
+        '}',
+      );
+
+      const colAccess = 's.Collections.' + colGo;
+      nilChecks.push(colAccess + ' == nil', colAccess + '.Items == nil');
+      completenessChecks.push('!' + colAccess + '.Complete');
+
+      const conflictChecks: string[] = [];
+      if (itemType === d.on) {
+        const subjectDiffs = subjectFieldsMeta
+          .filter((f) => goFields.has(f.key))
+          .map((f) => 'item.' + goFields.get(f.key)! + ' != s.' + f.goName);
+        if (subjectDiffs.length > 0) {
+          conflictChecks.push(
+            'if item.ID == s.ID && (' +
+              subjectDiffs.join(' || ') +
+              ') { return needRefuse("conflicting_evidence") }',
+          );
+        }
+      }
+
+      const isSharedItem = model.shared?.includes(itemType) === true;
+      for (const priorLink of linksMeta.values()) {
+        if (priorLink.targetType !== itemType) continue;
+        if (!isSharedItem && (Boolean(priorLink.entityField) || Boolean(backRef.entityField))) continue;
+        const linkAccess = 's.Links.' + priorLink.goName;
+        const linkGuard = priorLink.nullable ? linkAccess + ' != nil && ' : '';
+        const fieldDiffs = ['item.Revision != ' + linkAccess + '.Revision'];
+        for (const [fk, lGo] of priorLink.goFields.entries()) {
+          const iGo = goFields.get(fk);
+          if (iGo) fieldDiffs.push('item.' + iGo + ' != ' + linkAccess + '.' + lGo);
+        }
+        conflictChecks.push(
+          'if ' +
+            linkGuard +
+            linkAccess +
+            '.ID == item.ID && (' +
+            fieldDiffs.join(' || ') +
+            ') { return needRefuse("conflicting_evidence") }',
+        );
+      }
+
+      conflictChecks.push(
+        'for j := 0; j < i; j++ {',
+        'prior := ' + colAccess + '.Items[j]',
+        'if prior.ID == item.ID {',
+        'if prior != item { return needRefuse("conflicting_evidence") }',
+        'return refuse("invalid_reference_shape")',
+        '}',
+        '}',
+      );
+
+      for (const priorCol of collectionsMeta.values()) {
+        if (priorCol.itemType !== itemType) continue;
+        if (!isSharedItem && (Boolean(priorCol.entityField) || Boolean(backRef.entityField))) continue;
+        conflictChecks.push(
+          'for _, prior := range s.Collections.' + priorCol.goName + '.Items {',
+          'if prior.ID == item.ID && ' + priorCol.itemStructName + '(item) != prior {',
+          'return needRefuse("conflicting_evidence")',
+          '}',
+          '}',
+        );
+      }
+
+      itemValidationBlocks.push(
+        'for i, item := range ' + colAccess + '.Items {',
+        'if ' + itemChecks.join(' || ') + ' { return refuse("invalid_reference_shape") }',
+        ...conflictChecks,
+        '}',
+      );
+
+      collectionsMeta.set(colKey, {
+        key: colKey,
+        goName: colGo,
+        colStructName,
+        itemStructName,
+        itemType,
+        viaField,
+        viaGo,
+        ...(backRef.entityField ? { entityField: backRef.entityField } : {}),
+        intFields,
+        goFields,
+      });
+    }
+
+    collectionValidationStatements.push(
+      'if ' + nilChecks.join(' || ') + ' { return refuse("invalid_reference_shape") }',
+      ...itemValidationBlocks,
+      'if ' + completenessChecks.join(' || ') + ' { return needRefuse("incomplete_set") }',
+    );
+  }
+
+  const rawBody = parse(stripTypeScriptTypes(rule), { ecmaVersion: 'latest', sourceType: 'module' }).body.filter(
     (n) => n.type !== 'EmptyStatement',
   );
-  const item = body[0];
+  const importedHelpers = new Set<string>();
+  let item: Node | undefined;
+  for (const stmt of rawBody) {
+    if (stmt.type === 'ImportDeclaration') {
+      if (
+        item !== undefined ||
+        stmt.source.type !== 'Literal' ||
+        stmt.source.value !== '@jiaxu/modeling' ||
+        !stmt.specifiers.length
+      )
+        throw Error('Expected only count or sum helper imports from @jiaxu/modeling');
+      for (const sp of stmt.specifiers) {
+        if (
+          sp.type !== 'ImportSpecifier' ||
+          sp.imported.type !== 'Identifier' ||
+          sp.local.type !== 'Identifier' ||
+          sp.imported.name !== sp.local.name ||
+          (sp.local.name !== 'count' && sp.local.name !== 'sum') ||
+          importedHelpers.has(sp.local.name)
+        )
+          throw Error('Unsupported import specifier in Go rule');
+        importedHelpers.add(sp.local.name);
+      }
+    } else if (item === undefined) {
+      item = stmt;
+    } else {
+      throw Error('Expected one exported const rule');
+    }
+  }
   if (
-    body.length !== 1 ||
     item?.type !== 'ExportNamedDeclaration' ||
     item.declaration?.type !== 'VariableDeclaration' ||
     item.declaration.kind !== 'const' ||
@@ -271,12 +510,15 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
     fn.params[0]?.type !== 'ObjectPattern' ||
     !identifier(fn.params[1], 'nowUs')
   )
-    throw Error('Expected named decision with ({ subject: s, links?: l }, nowUs)');
+    throw Error('Expected named decision with ({ subject: s, links?: l, collections?: c }, nowUs)');
   const arg = fields(fn.params[0]);
   if (!identifier(arg.get('subject'), 's')) fail('subject binding');
   const hasLinks = arg.has('links');
   if (hasLinks && !identifier(arg.get('links'), 'l')) fail('links binding');
-  if (arg.size !== (hasLinks ? 2 : 1)) fail('parameter binding');
+  const hasCollectionsParam = arg.has('collections');
+  if (hasCollectionsParam && !identifier(arg.get('collections'), 'c')) fail('collections binding');
+  if (hasCollectionsParam && !hasCollections) fail('collections binding without declared collections');
+  if (arg.size !== 1 + (hasLinks ? 1 : 0) + (hasCollectionsParam ? 1 : 0)) fail('parameter binding');
 
   const invariants = effectiveInvariants(model, d);
   const locals = new Map<string, Term>([['nowUs', { kind: 'int', go: 'float64(nowUs)' }]]);
@@ -501,6 +743,17 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
               const afterSum = '(sum128{})' + group.map((field) => '.add(' + afterInt(field) + ')').join('');
               lines.push('if ' + beforeSum + ' != ' + afterSum + ' { return refuse("invariant_violated") }');
             }
+            if (invariants.bounds) {
+              const boundConds: string[] = [];
+              for (const [field, bound] of Object.entries(invariants.bounds)) {
+                const val = afterInt(field);
+                if (bound.min !== undefined) boundConds.push(val + ' < ' + bound.min);
+                if (bound.max !== undefined) boundConds.push(val + ' > ' + bound.max);
+              }
+              if (boundConds.length) {
+                lines.push('if ' + boundConds.join(' || ') + ' { return refuse("invariant_violated") }');
+              }
+            }
           }
           output += ', Changes:' + literal(changes);
         }
@@ -537,6 +790,20 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
     return lines.join('\n');
   }
 
+  function compileCollectionAccess(arg: Node | undefined): CollectionMeta | undefined {
+    if (
+      arg?.type === 'MemberExpression' &&
+      !arg.computed &&
+      !arg.optional &&
+      hasCollectionsParam &&
+      identifier(arg.object, 'c') &&
+      arg.property.type === 'Identifier'
+    ) {
+      return collectionsMeta.get(arg.property.name) ?? fail('unknown collection ' + arg.property.name);
+    }
+    return undefined;
+  }
+
   function compileConst(n: Node, tag: string, scope: Map<string, Term>, nonNull: ReadonlySet<string>) {
     if (n.type !== 'VariableDeclaration' || n.kind !== 'const' || n.declarations.length !== 1)
       return fail('expected guard, constant or final return');
@@ -546,11 +813,40 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
       !v.init ||
       scope.has(v.id.name) ||
       v.id.name === 's' ||
-      (hasLinks && v.id.name === 'l')
+      (hasLinks && v.id.name === 'l') ||
+      (hasCollectionsParam && v.id.name === 'c') ||
+      importedHelpers.has(v.id.name)
     )
       throw Error('Expected fresh const');
-    const value = expr(v.init, true, scope, nonNull);
     const go = 'v' + tag;
+    if (v.init.type === 'CallExpression' && !v.init.optional) {
+      if (identifier(v.init.callee, 'count') && !scope.has('count') && v.init.arguments.length === 1) {
+        const col = compileCollectionAccess(v.init.arguments[0] as Node | undefined);
+        if (!col) return fail('count expects c.<collection>');
+        scope.set(v.id.name, { kind: 'int', go });
+        computed.add(go);
+        return go + ' := float64(len(s.Collections.' + col.goName + '.Items))';
+      }
+      if (identifier(v.init.callee, 'sum') && !scope.has('sum') && v.init.arguments.length === 2) {
+        const col = compileCollectionAccess(v.init.arguments[0] as Node | undefined);
+        const fieldArg = v.init.arguments[1] as Node | undefined;
+        if (!col || fieldArg?.type !== 'Literal' || typeof fieldArg.value !== 'string')
+          return fail('sum expects (c.<collection>, "<intField>")');
+        const fieldGo =
+          col.intFields.get(fieldArg.value) ??
+          fail('unknown collection integer field ' + col.key + '.' + fieldArg.value);
+        scope.set(v.id.name, { kind: 'int', go });
+        computed.add(go);
+        return [
+          'var ' + go + ' float64',
+          'for _, item := range s.Collections.' + col.goName + '.Items {',
+          go + ' = ' + go + ' + float64(item.' + fieldGo + ')',
+          'if !safe(' + go + ') { return refuse("invalid_result") }',
+          '}',
+        ].join('\n');
+      }
+    }
+    const value = expr(v.init, true, scope, nonNull);
     if (value.kind !== 'int') return fail('integer locals only');
     scope.set(v.id.name, { kind: value.kind, go });
     computed.add(go);
@@ -596,16 +892,30 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
   if (subjectChecks.length)
     statements.push('if ' + subjectChecks.join(' || ') + ' { return refuse("invalid_subject_shape") }');
   statements.push(...linkValidationStatements);
+  statements.push(...collectionValidationStatements);
   statements.push(...compileBlock(fn.body.body, '', locals, initialNonNull));
 
   // Compile the model's assignments once. Each call starts with a value copy
   // and can only apply changes returned by its own invocation of Decide.
-  const cloneLinks = [...linksMeta.values()].flatMap((m) => [
-    'if s.Links.' + m.goName + ' != nil {',
-    'cp_' + m.edge + ' := *s.Links.' + m.goName,
-    's.Links.' + m.goName + ' = &cp_' + m.edge,
-    '}',
-  ]);
+  const cloneLinks = [
+    ...[...linksMeta.values()].flatMap((m) => [
+      'if s.Links.' + m.goName + ' != nil {',
+      'cp_' + m.edge + ' := *s.Links.' + m.goName,
+      's.Links.' + m.goName + ' = &cp_' + m.edge,
+      '}',
+    ]),
+    ...[...collectionsMeta.values()].flatMap((m) => [
+      'if s.Collections.' + m.goName + ' != nil {',
+      'cp_col_' + m.key + ' := *s.Collections.' + m.goName,
+      'if cp_col_' + m.key + '.Items != nil {',
+      'items_' + m.key + ' := make([]' + m.itemStructName + ', len(cp_col_' + m.key + '.Items))',
+      'copy(items_' + m.key + ', cp_col_' + m.key + '.Items)',
+      'cp_col_' + m.key + '.Items = items_' + m.key,
+      '}',
+      's.Collections.' + m.goName + ' = &cp_col_' + m.key,
+      '}',
+    ]),
+  ];
   const stepsForIntent = Object.entries(d.transitions ?? {}).flatMap(([intent, patch]) => [
     'case ' + quote(intent) + ':',
     ...Object.keys(patch).map((field) => {
@@ -645,6 +955,9 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
     ...declarations,
     '}',
     ...(via.length > 0 ? ['type Links struct {', ...linksStructFields, '}', ...linkStructDecls] : []),
+    ...(hasCollections
+      ? ['type Collections struct {', ...collectionsStructFields, '}', ...collectionStructDecls]
+      : []),
     'type Decision struct {',
     'Kind string `json:"kind"`',
     'Reason string `json:"reason"`',
@@ -698,7 +1011,7 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
     ...(usesNeedRefuse
       ? ['func needRefuse(code string) Decision { return Decision{Kind: "need", Code: code, Reason: code} }']
       : []),
-    ...(via.length > 0
+    ...(via.length > 0 || hasCollections
       ? [
           'func validRevision(s string) bool {',
           'nonSpace := false',
@@ -765,6 +1078,25 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
     '}',
     '',
   ].join('\n');
+  const participatingTypes = new Set<string>([
+    d.on,
+    ...[...linksMeta.values()].map((m) => m.targetType),
+    ...[...collectionsMeta.values()].map((m) => m.itemType),
+  ]);
+  const boundSources: Record<string, SourceBinding> = {};
+  if (model.bindings) {
+    for (const t of participatingTypes) {
+      const b = model.bindings[t];
+      if (!b) continue;
+      const projKeys = d.select ? d.select[t]! : Object.keys(model.objects[t]!);
+      boundSources[t] = {
+        source: b.source,
+        scope: b.scope,
+        asOf: b.asOf,
+        fields: Object.fromEntries(projKeys.map((k) => [k, b.fields[k]!])),
+      };
+    }
+  }
   const manifest = {
     format: 1,
     decision: key,
@@ -773,6 +1105,12 @@ export function compileGo(source: string, rule: string, decisionKey?: string) {
     timeUnit: 'us',
     target: 'go',
     programDigest: sha(program),
+    ...(model.bindings
+      ? {
+          bindingsDigest: digestOf(model.bindings),
+          ...(Object.keys(boundSources).length ? { bindings: boundSources } : {}),
+        }
+      : {}),
   };
   const digest = sha(JSON.stringify(manifest));
   const go =

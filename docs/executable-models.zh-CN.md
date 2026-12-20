@@ -21,7 +21,11 @@ transitions: { rotate: { used: 'next' } },
 
 ```ts
 invariants: {
-  bin: { nonNegative: ['free', 'reserved'], conserve: [['free', 'reserved']] },
+  bin: {
+    nonNegative: ['free', 'reserved'],
+    conserve: [['free', 'reserved']],
+    bounds: { reserved: { min: 0, max: 500 } },
+  },
 },
 decisions: {
   allocate: {
@@ -34,9 +38,36 @@ decisions: {
 }
 ```
 
-- **后置状态不变量**：`add`/`sub` 按安全整数算术求值（超出 `±(2^53 - 1)` 时拒绝并返回 `invalid_result`），随后检查 `nonNegative`（变化后字段 `>= 0`）与 `conserve`（组内字段在变化前后的精确整数总和相等）。一旦违反不变量（包括把状态变化误绑到不守恒的参数），TS `preview()` 与 Go `Decide` / `Step` 均确定性地返回 `deny`（`invariant_violated`），不产生 `changes`，输入副本保持原状。
+- **后置状态不变量**：`add`/`sub` 按安全整数算术求值（超出 `±(2^53 - 1)` 时拒绝并返回 `invalid_result`），随后依次检查 `nonNegative`（变化后字段 `>= 0`）、`conserve`（组内字段在变化前后的精确整数总和相等）与 `bounds`（`min <= after[f] <= max`，对象级与判断级 `bounds` 自动按更严格的交集合并，若合并后 `min > max` 则在编译期拒绝）。一旦违反不变量，TS `preview()` 与 Go `Decide` / `Step` 均确定性地返回 `deny`（`invariant_violated`），不产生 `changes`，输入副本保持原状。
 - **结构化 `needs`**：声明 `needs` 后，TS 类型与 Go 编译器都会将 `need` 的 `code` 约束在已声明范围内，并在返回结果中自动填入 `missing` 与 `suppliedBy`；未声明 `needs` 的判断保持原有行为。
 - **可确认部分与缺口 `answer`**：多字段 `answer` 支持整型、布尔与字面量文本字段，Go 目标同样支持在条件块内绑定局部整型常量计算缺口。
+
+## 带集合完整性门禁的 1 对多子集合与权威数据源绑定
+
+当判断依赖共享资源名下的 1 对多竞争记录（例如同一库存批次上的多笔活动预留）时，可在判断上声明 `collections`，并通过 `model.bindings` 将模型对象字段映射到宿主现有的权威视图或记录：
+
+```ts
+bindings: {
+  lot: {
+    source: 'inventory.lot_balance_v1',
+    scope: 'entity',
+    asOf: 'snapshot_at_us',
+    fields: { on_hand: 'on_hand_qty', allocated: 'allocated_qty', requested: 'request_qty' },
+  },
+},
+decisions: {
+  allocate_lot: {
+    on: 'lot',
+    collections: { reservations: { of: 'reservation', via: 'lot_id' } },
+    select: { lot: ['on_hand', 'allocated', 'requested'], reservation: ['lot_id', 'qty'] },
+    // ...
+  },
+}
+```
+
+- **集合完整性门禁**：每个子集合输入携带 `{ complete: boolean, items: [...] }`。在调用规则前，`preview()` 与 Go `Decide` 都会逐项核验身份、版本、投影字段、外键归属（`item[via] === subject.id`，不符时返回 `deny` / `invalid_reference_shape`）与跨证据快照一致性（不一致时返回 `need` / `conflicting_evidence`）。只要任一已声明子集合的 `complete === false`（例如分页或截断结果），求值立即返回 `need`（`incomplete_set`），绝不基于残缺集合超额承诺共享容量。通过核验的子集合记录会按确定性顺序写入 `preview()` 的 `evidence`，并在 `simulate` 与 `policy.Simulate` 中作为只读快照保留。
+- **纯集合聚合（`count`、`sum`）**：规则可从 `@jiaxu/modeling` 导入 `count` 与 `sum`，将 `count(c.reservations)` 或 `sum(c.reservations, 'qty')` 绑定为局部常量。TS `preview()` 与零依赖 Go 代码按相同顺序逐步累加 `sum`，一旦任一中间和或最终和超出 `±(2^53 - 1)`，两端均返回 `deny`（`invalid_result`）。
+- **权威数据源绑定（`bindings`、`projectBoundRow`）**：`model.bindings` 要求覆盖目标对象 100% 的已声明字段并校验作用域（默认 `'entity'`，`shared` 对象为 `'tenant'`）。`describe()` 与 `compileGo` 的 `manifest` 会输出 `bindingsDigest` 及按 `select` 收窄后的参与对象绑定信息；`projectBoundRow(model, objectName, rawRow, decisionKey?)` 可将宿主原始权威记录直接投影为规范化的 Praxis 行快照。
 
 ## 一份定义生成多种产物
 
@@ -52,7 +83,7 @@ const { go, manifest } = compileGo(modelSource, ruleSource, 'release');
 
 ## Go 目标的范围
 
-支持多对象模型（含 `shared` 对象）、显式 `select` 投影、可选 `via` 只读关联对象（必填引用或 `nullable: true` 可空引用），以及参与对象投影后的必填整型与布尔字段（无需进入 Go 的文本、日期、时刻或引用字段可通过 `select` 隐去，`[]` 可将关联对象仅投影为 `ID` 与 `Revision`）。当未声明 `via` 时，`Input` 保持原有的扁平结构体；声明 `via` 时，`Input` 附带 `Links` 及带 `ID`、`Revision` 与投影字段的只读 `*<Edge>Link` 结构体。函数使用 `({ subject: s }, nowUs)` 或 `({ subject: s, links: l }, nowUs)` 具名导出箭头函数。支持整数常量、布尔运算、比较、可空关联判空（`l.review === null`、`l.review !== null`，编译器强制要求先判空或通过 `&&`/`||` 短路保护后才能读取 `l.<link>.<field>`）、条件提前返回及一个最终返回。每次加减单独绑定为常量。调用、循环、可变状态、嵌套算式、文本提议参数等不在此目标的范围内。
+支持多对象模型（含 `shared` 对象）、显式 `select` 投影、可选 `via` 只读关联对象（必填引用或 `nullable: true` 可空引用）、可选 `collections` 1 对多子集合（声明时 `Input` 附带 `ID` 与 `Collections`），以及参与对象投影后的必填整型与布尔字段（无需进入 Go 的文本、日期、时刻或引用字段可通过 `select` 隐去，`[]` 可将关联对象仅投影为 `ID` 与 `Revision`）。当未声明 `via` 与 `collections` 时，`Input` 保持原有的扁平结构体；声明 `via` 时，`Input` 附带 `Links` 及带 `ID`、`Revision` 与投影字段的只读 `*<Edge>Link` 结构体。函数使用 `({ subject: s, links?: l, collections?: c }, nowUs)` 具名导出箭头函数（可在文件顶部声明 `import { count, sum } from '@jiaxu/modeling'`）。支持整数常量、`count(c.<collection>)`、`sum(c.<collection>, '<intField>')`、布尔运算、比较、可空关联判空（`l.review === null`、`l.review !== null`，编译器强制要求先判空或通过 `&&`/`||` 短路保护后才能读取 `l.<link>.<field>`）、条件提前返回及一个最终返回。每次加减或集合聚合单独绑定为常量。任意函数调用、循环、可变状态、嵌套算式、文本提议参数等不在此目标的范围内。
 
 Go 按 IEEE 754 双精度逐步计算每次加减和比较，与 JS 执行 TS 规则的方式完全相同。因此两端对任何输入都给出同一结论，中间值超过 2^53 时也一样。与 `preview()` 相同，时钟超出安全整数范围返回 `not_authorized`，主体整数字段越界返回 `invalid_subject_shape`，必填关联对象缺失返回 `missing_reference`（`need`），关联对象的 `ID`、`Revision` 或整数字段不合法返回 `invalid_reference_shape`，同一关联记录出现不一致快照返回 `conflicting_evidence`（`need`），整数结果越界返回 `invalid_result`。实际的件数和时间戳达不到这个量级。依赖这种数值的规则，在两种语言里会同样出错。生成文件保持零标准库依赖并声明 `package policy`，每个判断放在单独的 Go 包里。
 

@@ -8,10 +8,12 @@ import {
   modelDigest,
   object,
   positive,
-   validate,
+  UNSAFE_SUM_CODE,
+  validate,
   validText,
 } from './model.js';
 import type {
+  Collection,
   Decision,
   Definition,
   Facts,
@@ -24,6 +26,7 @@ import type {
   Refusal,
   Row,
   Rule,
+  SourceBinding,
   Transition,
 } from './model.js';
 
@@ -268,6 +271,63 @@ export function normalizeRow<M extends Model, O extends keyof M['objects'] & str
   if (!Object.hasOwn(model.objects, type)) return;
   return row(model, { on: type }, type, input) as Row<M, O> | undefined;
 }
+function readPath(source: Record<string, unknown>, path: string): unknown {
+  if (Object.hasOwn(source, path)) return source[path];
+  if (!path.includes('.')) return undefined;
+  let cur: unknown = source;
+  for (const part of path.split('.')) {
+    if (!object(cur) || !Object.hasOwn(cur, part)) return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+// Projects an authoritative host record using the model's declared source binding
+// into a normalized Praxis row without hand-written field renaming glue.
+export function projectBoundRow<M extends Model, O extends keyof M['objects'] & string>(
+  model: M,
+  objectName: O,
+  raw: unknown,
+  decisionKey?: Key<M>,
+): Row<M, O> | undefined {
+  validate(model);
+  if (!Object.hasOwn(model.objects, objectName)) throw Error('Unknown object: ' + String(objectName));
+  const binding = model.bindings?.[objectName];
+  if (!binding) throw Error('No source binding declared for object: ' + String(objectName));
+  if (decisionKey !== undefined && !Object.hasOwn(model.decisions, decisionKey))
+    throw Error('Unknown decision: ' + String(decisionKey));
+  if (!object(raw)) return undefined;
+  const asOfVal = readPath(raw, binding.asOf);
+  if (
+    asOfVal !== undefined &&
+    !Number.isSafeInteger(asOfVal) &&
+    !(typeof asOfVal === 'string' && instant(asOfVal) !== undefined)
+  )
+    return undefined;
+  const selectedDecision =
+    decisionKey !== undefined &&
+    model.decisions[decisionKey]?.select &&
+    Object.hasOwn(model.decisions[decisionKey]!.select!, objectName)
+      ? model.decisions[decisionKey]!
+      : ({ on: objectName } as Definition);
+  const fields = projection(model, selectedDecision, objectName);
+  const candidate: Record<string, unknown> = {
+    tenant_id: raw.tenant_id,
+    id: raw.id,
+    revision: raw.revision,
+  };
+  if (!shared(model, objectName)) {
+    candidate.entity_id = raw.entity_id;
+  } else if (Object.hasOwn(raw, 'entity_id') && raw.entity_id !== undefined) {
+    return undefined;
+  }
+  for (const fieldKey of Object.keys(fields)) {
+    const sourcePath = binding.fields[fieldKey]!;
+    const val = readPath(raw, sourcePath);
+    if (val === undefined) return undefined;
+    candidate[fieldKey] = val;
+  }
+  return row(model, selectedDecision, objectName, candidate) as Row<M, O> | undefined;
+}
 function witness(type: string, record: Snapshot, via: string | null): Evidence {
   const { tenant_id, entity_id, id, revision } = record;
   return Object.freeze({
@@ -312,9 +372,13 @@ export function describe<M extends Model, K extends Key<M>>(model: M, key: K, gr
     const f = model.objects[d.on]![via]!;
     if ('ref' in f) types.add(f.ref);
   }
+  for (const spec of Object.values(d.collections ?? {})) {
+    types.add(spec.of);
+  }
   const identities: Record<string, ReturnType<typeof identity>> = {};
   const objects: Record<string, Fields> = {};
   const positiveIntegers: Record<string, string[]> = {};
+  const boundSources: Record<string, SourceBinding> = {};
   for (const t of types) {
     const ids = identity(model, t);
     const fields = projection(model, d, t);
@@ -325,6 +389,15 @@ export function describe<M extends Model, K extends Key<M>>(model: M, key: K, gr
       ...ids.filter((k) => k !== 'revision'),
       ...Object.keys(fields).filter((k) => scopes.has(k) || 'ref' in fields[k]!),
     ];
+    const b = model.bindings?.[t];
+    if (b) {
+      boundSources[t] = {
+        source: b.source,
+        scope: b.scope,
+        asOf: b.asOf,
+        fields: Object.fromEntries(Object.keys(fields).map((k) => [k, b.fields[k]!])),
+      };
+    }
   }
   const invariants = effectiveInvariants(model, d);
   return structuredClone({
@@ -333,9 +406,16 @@ export function describe<M extends Model, K extends Key<M>>(model: M, key: K, gr
     decision: key,
     on: d.on,
     via: d.via ?? [],
+    ...(d.collections ? { collections: d.collections } : {}),
     identity: identities,
     objects,
     positiveIntegers,
+    ...(model.bindings
+      ? {
+          bindingsDigest: digestOf(model.bindings),
+          ...(Object.keys(boundSources).length ? { bindings: boundSources } : {}),
+        }
+      : {}),
     ...(d.answer ? { answer: d.answer } : {}),
     ...(d.intents ? { intents: d.intents } : {}),
     ...(d.transitions ? { transitions: d.transitions } : {}),
@@ -397,7 +477,82 @@ function resolveLinks(
     evidence.push(witness(field.ref, target, edge));
     related[edge] = target;
   }
-  return { links: Object.freeze(related), evidence: Object.freeze(evidence) };
+  return { links: Object.freeze(related), evidence, seen };
+}
+
+function resolveCollections(
+  model: Model,
+  d: Definition,
+  grant: Grant,
+  subject: Snapshot,
+  collectionsInput: Record<string, unknown>,
+  seen: Map<string, Snapshot>,
+  evidence: Evidence[],
+) {
+  const declared = d.collections!;
+  const colKeys = Object.keys(declared).sort();
+  if (!exact(collectionsInput, colKeys)) return failure('deny', 'invalid_reference_shape');
+  for (const colName of colKeys) {
+    const rawCol = collectionsInput[colName];
+    if (
+      !object(rawCol) ||
+      !exact(rawCol, ['complete', 'items']) ||
+      typeof rawCol.complete !== 'boolean' ||
+      !Array.isArray(rawCol.items)
+    )
+      return failure('deny', 'invalid_reference_shape');
+  }
+  const key = (type: string, r: Snapshot) => [type, r.entity_id, r.id].join(':');
+  const resolved: Record<string, Collection<Snapshot>> = Object.create(null);
+  for (const colName of colKeys) {
+    const spec = declared[colName]!;
+    const backRef = model.objects[spec.of]![spec.via]!;
+    if (!('ref' in backRef)) throw Error('Invalid collection reference');
+    const rawCol = collectionsInput[colName] as { complete: boolean; items: unknown[] };
+    const items: Snapshot[] = [];
+    const seenInCol = new Set<string>();
+    for (const rawItem of rawCol.items) {
+      const item = row(model, d, spec.of, rawItem);
+      if (!item || item[spec.via] !== subject.id) return failure('deny', 'invalid_reference_shape');
+      if (item.tenant_id !== grant.tenant_id) return failure('deny', 'reference_mismatch');
+      if (subject.entity_id !== undefined) {
+        const expectedSubjectEntity = backRef.entityField ? item[backRef.entityField] : item.entity_id;
+        if (expectedSubjectEntity !== subject.entity_id) return failure('deny', 'reference_mismatch');
+      }
+      if (
+        item.entity_id !== undefined &&
+        item.entity_id !== grant.entity_id &&
+        !(
+          Array.isArray(grant.references) &&
+          grant.references.some(
+            (r: Partner) =>
+              r?.via === colName &&
+              r.entity_id === item.entity_id &&
+              r.id === item.id &&
+              r.revision === item.revision,
+          )
+        )
+      )
+        return failure('deny', 'reference_not_granted');
+      const k = key(spec.of, item);
+      const prior = seen.get(k);
+      if (prior && Object.keys(prior).some((name) => prior[name] !== item[name]))
+        return failure('need', 'conflicting_evidence');
+      if (seenInCol.has(k)) return failure('deny', 'invalid_reference_shape');
+      seen.set(k, item);
+      seenInCol.add(k);
+      items.push(item);
+      evidence.push(witness(spec.of, item, colName));
+    }
+    resolved[colName] = Object.freeze({
+      complete: rawCol.complete,
+      items: Object.freeze(items),
+    });
+  }
+  for (const colName of colKeys) {
+    if (!resolved[colName]!.complete) return failure('need', 'incomplete_set');
+  }
+  return { collections: Object.freeze(resolved), evidence: Object.freeze(evidence) };
 }
 
 function payload(shape: Fields, v: unknown) {
@@ -450,7 +605,13 @@ export function preview<M extends Model, K extends Key<M>>(
   if (!permitted(model, key, grant, nowUs) || binding.version !== grant.ruleVersion)
     return failure('deny', 'not_authorized');
   const d = model.decisions[key]!;
-  if (!object(input) || !exact(input, ['subject', 'links']) || !object(input.links))
+  const hasCollections = Boolean(d.collections);
+  if (
+    !object(input) ||
+    !exact(input, hasCollections ? ['subject', 'links', 'collections'] : ['subject', 'links']) ||
+    !object(input.links) ||
+    (hasCollections && !object(input.collections))
+  )
     return failure('need', 'invalid_snapshot');
   const subject = row(model, d, d.on, input.subject);
   if (!subject) return failure('deny', 'invalid_subject_shape');
@@ -463,7 +624,25 @@ export function preview<M extends Model, K extends Key<M>>(
   if (subject.revision !== grant.revision) return failure('need', 'stale_revision');
   const linked = resolveLinks(model, d, grant, subject, input.links);
   if ('kind' in linked) return linked;
-  const facts = Object.freeze({ subject, links: linked.links });
+  let finalEvidence: readonly Evidence[];
+  let facts: Record<string, unknown>;
+  if (hasCollections) {
+    const collected = resolveCollections(
+      model,
+      d,
+      grant,
+      subject,
+      input.collections as Record<string, unknown>,
+      linked.seen,
+      linked.evidence,
+    );
+    if ('kind' in collected) return collected;
+    finalEvidence = collected.evidence;
+    facts = Object.freeze({ subject, links: linked.links, collections: collected.collections });
+  } else {
+    finalEvidence = Object.freeze(linked.evidence);
+    facts = Object.freeze({ subject, links: linked.links });
+  }
   const trace = Object.freeze({
     decision: key,
     modelDigest: grant.modelDigest,
@@ -473,7 +652,15 @@ export function preview<M extends Model, K extends Key<M>>(
   });
   const definition = structuredClone(d);
   const invariants = effectiveInvariants(model, definition);
-  const result = resultOf(definition, binding.decide(facts as Facts<M, K>, nowUs));
+  let rawDecision: unknown;
+  try {
+    rawDecision = binding.decide(facts as Facts<M, K>, nowUs);
+  } catch (e) {
+    if (e instanceof RangeError && (e as RangeError & { code?: string }).code === UNSAFE_SUM_CODE)
+      return failure('deny', 'invalid_result');
+    throw e;
+  }
+  const result = resultOf(definition, rawDecision);
   if (!result) return failure('deny', 'invalid_result');
   let needDetails: Readonly<{ missing: readonly string[]; suppliedBy: string }> | undefined;
   if (result.kind === 'need' && definition.needs) {
@@ -512,7 +699,7 @@ export function preview<M extends Model, K extends Key<M>>(
     ...(needDetails ?? {}),
     ...(changes ? { changes } : {}),
     mode: 'simulation' as const,
-    evidence: linked.evidence,
+    evidence: finalEvidence,
     trace,
   }) as Preview<M['decisions'][K]>;
 }
@@ -536,6 +723,11 @@ function satisfiesInvariants(
     }
     if (beforeSum !== afterSum) return false;
   }
+  for (const [field, bound] of Object.entries(invariants.bounds ?? {})) {
+    const value = after(field);
+    if ((bound.min !== undefined && value < bound.min) || (bound.max !== undefined && value > bound.max))
+      return false;
+  }
   return true;
 }
 
@@ -558,7 +750,10 @@ export function simulate<M extends Model, K extends Key<M>>(
     const decision = preview(model, key, grant, nowUs, currentInput, binding);
     if (decision.kind === 'propose' && decision.changes && currentSubject && object(input)) {
       currentSubject = Object.freeze({ ...currentSubject, ...decision.changes });
-      currentInput = { subject: currentSubject, links: input.links };
+      currentInput =
+        'collections' in input
+          ? { subject: currentSubject, links: input.links, collections: input.collections }
+          : { subject: currentSubject, links: input.links };
     }
     steps.push(
       Object.freeze({
