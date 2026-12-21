@@ -34,13 +34,15 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.targets.json",
-    "example": "node dist/cli.js compile examples/first-article.model.ts build/first-article && node dist/cli.js compile examples/maintenance.model.ts build/maintenance",
+    "example": "node dist/cli.js compile examples/first-article.model.ts build/first-article && node dist/cli.js compile examples/maintenance.model.ts build/maintenance && node dist/cli.js compile examples/shift-metrology.model.ts build/shift-metrology && node dist/cli.js compile examples/rework-labor.model.ts build/rework-labor",
     "test": "npm run build && npm run example && npm run check:artifacts && tsc -p tsconfig.check.json && node --test test/*.test.ts",
     "prepack": "npm run build",
     "test:pg": "npm run build && npm run example && node test/postgres.ts",
     "demo": "npm run build && npm run example && node examples/first-article.ts",
-    "check:artifacts": "node dist/cli.js check examples/first-article.model.ts build/first-article && node dist/cli.js check examples/maintenance.model.ts build/maintenance",
+    "check:artifacts": "node dist/cli.js check examples/first-article.model.ts build/first-article && node dist/cli.js check examples/maintenance.model.ts build/maintenance && node dist/cli.js check examples/shift-metrology.model.ts build/shift-metrology && node dist/cli.js check examples/rework-labor.model.ts build/rework-labor",
     "demo:maintenance": "npm run build && npm run example && node examples/maintenance.ts",
+    "demo:shift-metrology": "npm run build && npm run example && node examples/shift-metrology.ts",
+    "demo:rework-labor": "npm run build && npm run example && node examples/rework-labor.ts",
     "demo:replay": "npm run build && npm run example && node examples/replay.ts"
   },
   "dependencies": {

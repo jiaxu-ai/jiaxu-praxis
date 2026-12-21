@@ -41,7 +41,7 @@ Select the verification lane matching your change:
    ```
    Executes:
    - `npm run build` (`tsc -p tsconfig.json && tsc -p tsconfig.targets.json`)
-   - `npm run example` (compiles `examples/first-article.model.ts` and `examples/maintenance.model.ts` into `model.json`, `contract.ts`, and `schema.sql`)
+   - `npm run example` (compiles `examples/first-article.model.ts`, `examples/maintenance.model.ts`, `examples/shift-metrology.model.ts`, and `examples/rework-labor.model.ts` into `model.json`, `contract.ts`, and `schema.sql`)
    - `npm run check:artifacts` (`node dist/cli.js check ...` verifying zero generated artifact drift)
    - `tsc -p tsconfig.check.json` (strict TypeScript typecheck across sources, examples, and tests)
    - `node --test test/*.test.ts` (kernel, contracts, scope/cross-plant delegation, transitions, projections, invariants & structured `needs`, bounded collections & bindings, linked objects & `reconcile`, CLI, public boundary tests, Go codegen, and full TS-to-Go parity via `test/go-runner/main.go`)
@@ -49,6 +49,8 @@ Select the verification lane matching your change:
    ```bash
    npm run demo
    npm run demo:maintenance
+   npm run demo:shift-metrology
+   npm run demo:rework-labor
    npm run demo:replay
    ```
    Confirms positive (`answer`), missing-evidence (`need`), refusal (`deny`), proposal (`propose`), and deterministic replay traces.
