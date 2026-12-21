@@ -50,6 +50,10 @@ jobs:
           cache: false
       - name: Check public source boundaries before installing dependencies
         run: node scripts/check-public.mjs
+      - name: Run jxstack public OSS hygiene and scaffolding-debt gates
+        run: |
+          ./tools/jxstack/verify.sh --prepare
+          ./tools/jxstack/negative.sh --prepare
       - run: npm ci --ignore-scripts
       - run: npm test
       - name: Test the generated schema on an isolated database
