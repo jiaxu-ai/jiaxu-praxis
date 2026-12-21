@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { modelDigest, preview, reconcile, simulate, type Model } from '@jiaxu/modeling';
+import { modelDigest, preview, projectBoundRow, reconcile, simulate, type Model } from '@jiaxu/modeling';
+import { readModel } from '@jiaxu/modeling/compiler';
 import { compileGo } from '@jiaxu/modeling/go';
 
 const go = (() => {
@@ -1503,7 +1504,9 @@ async function compareCollections(
       collections,
     });
 
-    const defaultCols = { reservations: { complete: true, items: [] } };
+    const defaultCols = Object.fromEntries(
+      Object.keys(d.collections ?? {}).map((colKey) => [colKey, { complete: true, items: [] }]),
+    );
     const payload = [
       ...cases.map((c) => ({
         NowUs: c.nowUs,
@@ -2090,6 +2093,958 @@ export const allocate_lot = ({ subject: s, links: l, collections: c }, nowUs: nu
       cases,
       trajectories,
       reconcileCases,
+    );
+  },
+);
+
+test(
+  'shift-gated metrology calendar, night-shift QC/CMM hard-block, deterministic queueing and quality-gated shipment match in TS and Go',
+  { skip },
+  async () => {
+    const modelSource = readFileSync(new URL('../examples/shift-metrology.model.ts', import.meta.url), 'utf8');
+    const shiftModel = readModel(modelSource);
+    const machiningRule = readFileSync(
+      new URL('../examples/shift-metrology/record-machining-progress.rule.ts', import.meta.url),
+      'utf8',
+    );
+    const calendarRule = readFileSync(
+      new URL('../examples/shift-metrology/book-metrology-capacity.rule.ts', import.meta.url),
+      'utf8',
+    );
+    const qcReleaseRule = readFileSync(
+      new URL('../examples/shift-metrology/release-lot-quality.rule.ts', import.meta.url),
+      'utf8',
+    );
+    const shipmentRule = readFileSync(
+      new URL('../examples/shift-metrology/release-customer-shipment.rule.ts', import.meta.url),
+      'utf8',
+    );
+
+    // Verify source bindings round-trip via projectBoundRow.
+    const projectedWindow = projectBoundRow(
+      shiftModel,
+      'metrology_window',
+      {
+        tenant_id: 1,
+        entity_id: 1,
+        id: 80,
+        revision: 'w-night',
+        snapshot_at_us: 1000,
+        shift_name: 'night',
+        night_window: true,
+        is_open: false,
+        total_capacity_min: 0,
+        booked_capacity_min: 0,
+        available_capacity_min: 0,
+        request_duration_min: 30,
+        next_open_day_window_id: 81,
+      },
+      'release_lot_quality',
+    );
+    assert.equal(projectedWindow?.is_night_shift, true);
+    assert.equal(projectedWindow?.capacity_minutes, 0);
+    assert.equal(projectedWindow?.next_day_window_id, 81);
+
+    // 1. record_machining_progress: permitted on both night and day shifts with operator self-check, never touches qc_released/cmm_verified.
+    const machLot = (overrides: Record<string, number | boolean> = {}) => ({
+      planned_qty: 20,
+      remaining_machining_qty: 8,
+      machined_qty: 12,
+      pending_qc_qty: 12,
+      qc_released_qty: 0,
+      qc_available_qty: 0,
+      shipped_qty: 0,
+      request_qty: 5,
+      operator_self_checked: true,
+      machine_telemetry_ok: true,
+      cmm_verified: false,
+      qc_released: false,
+      queued_window_id: 0,
+      ...overrides,
+    });
+    const nightMachWin = { id: 80, revision: 'wn1', is_night_shift: true, window_open: false, capacity_minutes: 0 };
+    const dayMachWin = { id: 81, revision: 'wd1', is_night_shift: false, window_open: true, capacity_minutes: 480 };
+
+    await compareLinkedAndReconcile(
+      shiftModel,
+      machiningRule,
+      'record_machining_progress',
+      [
+        {
+          nowUs: 100,
+          subject: machLot(),
+          links: { window_id: nightMachWin },
+          expect: {
+            kind: 'propose',
+            intent: 'advance_machining',
+            params: { qty: 5, self_checked: true },
+            changes: { remaining_machining_qty: 3, machined_qty: 17, pending_qc_qty: 17, operator_self_checked: true },
+            reason: 'Record machining progress and operator self-check observation.',
+          },
+        },
+        {
+          nowUs: 100,
+          subject: machLot({ operator_self_checked: false }),
+          links: { window_id: nightMachWin },
+          expect: {
+            kind: 'need',
+            code: 'operator_self_check',
+            missing: ['operator_self_checked'],
+            suppliedBy: 'machine_operator',
+            reason: 'Record operator self-check observation before logging machining progress.',
+          },
+        },
+        {
+          nowUs: 100,
+          subject: machLot({ request_qty: 10 }),
+          links: { window_id: nightMachWin },
+          expect: {
+            kind: 'answer',
+            value: { remaining_to_machine: 8, pending_qc_qty: 12, night_shift: true },
+            reason: 'Remaining unmachined quantity is smaller than the requested step.',
+          },
+        },
+        {
+          nowUs: 100,
+          subject: machLot(),
+          links: { window_id: { ...nightMachWin, capacity_minutes: 60 } },
+          expect: {
+            kind: 'deny',
+            code: 'night_capacity_must_be_zero',
+            reason: 'Night-shift metrology capacity must remain zero.',
+          },
+        },
+        {
+          nowUs: 100,
+          subject: machLot({ qc_released_qty: 15, qc_available_qty: 15, pending_qc_qty: 0 }),
+          links: { window_id: dayMachWin },
+          expect: {
+            kind: 'deny',
+            code: 'quantity_hierarchy_violated',
+            reason: 'Lot ledger violates shipped <= qc_released <= machined <= planned conservation.',
+          },
+        },
+      ],
+      [],
+      [],
+    );
+
+    // 2. book_metrology_capacity: bounded used_minutes <= capacity_minutes (<= 480), night shift capacity 0, set-complete slots.
+    const slot = (id: number, booked_minutes: number, cmm_required = true, window_id = 1) => ({
+      id,
+      revision: `s-${id}`,
+      window_id,
+      booked_minutes,
+      cmm_required,
+    });
+    const calWin = (overrides: Record<string, number | boolean> = {}) => ({
+      is_night_shift: false,
+      window_open: true,
+      capacity_minutes: 240,
+      used_minutes: 150,
+      free_minutes: 90,
+      requested_minutes: 60,
+      next_day_window_id: 82,
+      ...overrides,
+    });
+
+    await compareCollections(
+      shiftModel,
+      calendarRule,
+      'book_metrology_capacity',
+      [
+        // Day shift with open capacity books cleanly and preserves used + free == capacity.
+        {
+          nowUs: 200,
+          subject: calWin(),
+          links: {},
+          collections: { slots: { complete: true, items: [slot(1, 90), slot(2, 60)] } },
+          expect: {
+            kind: 'propose',
+            intent: 'reserve_metrology_slot',
+            params: { minutes: 60, active_bookings: 2 },
+            changes: { used_minutes: 210, free_minutes: 30 },
+            reason: 'Reserve bounded metrology capacity on the open day-shift calendar.',
+          },
+        },
+        // Day shift exceeding remaining free capacity queues deterministically to next_day_window_id.
+        {
+          nowUs: 200,
+          subject: calWin({ requested_minutes: 120 }),
+          links: {},
+          collections: { slots: { complete: true, items: [slot(1, 90), slot(2, 60)] } },
+          expect: {
+            kind: 'answer',
+            value: { bookable_minutes: 90, shortfall_minutes: 30, active_bookings: 2, queued_to_window_id: 82 },
+            reason: 'Insufficient day-shift metrology capacity; queue lot to next open day-shift window.',
+          },
+        },
+        // Night shift with capacity 0 deterministically queues to next_day_window_id.
+        {
+          nowUs: 200,
+          subject: calWin({
+            is_night_shift: true,
+            window_open: false,
+            capacity_minutes: 0,
+            used_minutes: 0,
+            free_minutes: 0,
+            requested_minutes: 45,
+            next_day_window_id: 81,
+          }),
+          links: {},
+          collections: { slots: { complete: true, items: [] } },
+          expect: {
+            kind: 'answer',
+            value: { bookable_minutes: 0, shortfall_minutes: 45, active_bookings: 0, queued_to_window_id: 81 },
+            reason: 'Night-shift metrology is closed; queue inspection to the next open day-shift window.',
+          },
+        },
+        // Night shift with non-zero capacity is refused.
+        {
+          nowUs: 200,
+          subject: calWin({
+            is_night_shift: true,
+            window_open: true,
+            capacity_minutes: 60,
+            used_minutes: 0,
+            free_minutes: 60,
+            requested_minutes: 30,
+          }),
+          links: {},
+          collections: { slots: { complete: true, items: [] } },
+          expect: {
+            kind: 'deny',
+            code: 'night_capacity_must_be_zero',
+            reason: 'Night-shift metrology resource capacity and bookings must be zero.',
+          },
+        },
+        // Incomplete collection set is halted by set-completeness gate.
+        {
+          nowUs: 200,
+          subject: calWin(),
+          links: {},
+          collections: { slots: { complete: false, items: [slot(1, 90)] } },
+          expect: { kind: 'need', code: 'incomplete_set', reason: 'incomplete_set' },
+        },
+        // Out-of-bounds > 480 capacity is refused.
+        {
+          nowUs: 200,
+          subject: calWin({ capacity_minutes: 500, free_minutes: 350 }),
+          links: {},
+          collections: { slots: { complete: true, items: [slot(1, 90), slot(2, 60)] } },
+          expect: {
+            kind: 'deny',
+            code: 'invalid_metrology_minutes',
+            reason: 'Metrology calendar minutes must stay within [0, 480].',
+          },
+        },
+      ],
+      [],
+      [
+        {
+          predicted: calWin({ used_minutes: 210, free_minutes: 30 }),
+          observed: calWin({ used_minutes: 220, free_minutes: 20 }),
+          expect: {
+            matched: false,
+            drifts: [
+              { field: 'used_minutes', predicted: 210, observed: 220, delta: 10 },
+              { field: 'free_minutes', predicted: 30, observed: 20, delta: -10 },
+            ],
+          },
+        },
+      ],
+    );
+
+    // 3. release_lot_quality: night shift hard-blocks QC release & CMM signoff and queues to next open day shift.
+    const qcLot = (overrides: Record<string, number | boolean> = {}) => ({
+      planned_qty: 20,
+      remaining_machining_qty: 0,
+      machined_qty: 20,
+      pending_qc_qty: 20,
+      qc_released_qty: 0,
+      qc_available_qty: 0,
+      shipped_qty: 0,
+      request_qty: 20,
+      inspection_minutes_needed: 60,
+      operator_self_checked: true,
+      machine_telemetry_ok: true,
+      first_piece_verified: true,
+      gauge_verified: true,
+      cmm_ready: true,
+      cmm_verified: false,
+      qc_released: false,
+      queued_window_id: 0,
+      ...overrides,
+    });
+    const nightQcWin = {
+      id: 80,
+      revision: 'wn1',
+      is_night_shift: true,
+      window_open: false,
+      capacity_minutes: 0,
+      used_minutes: 0,
+      free_minutes: 0,
+      next_day_window_id: 81,
+    };
+    const openDayQcWin = {
+      id: 81,
+      revision: 'wd1',
+      is_night_shift: false,
+      window_open: true,
+      capacity_minutes: 240,
+      used_minutes: 150,
+      free_minutes: 90,
+      next_day_window_id: 82,
+    };
+    const fullDayQcWin = {
+      id: 81,
+      revision: 'wd1-full',
+      is_night_shift: false,
+      window_open: true,
+      capacity_minutes: 240,
+      used_minutes: 210,
+      free_minutes: 30,
+      next_day_window_id: 82,
+    };
+
+    await compareLinkedAndReconcile(
+      shiftModel,
+      qcReleaseRule,
+      'release_lot_quality',
+      [
+        // Night shift with cmm_ready=true is hard-blocked even when self-check, telemetry, first-piece & gauge are all true!
+        {
+          nowUs: 300,
+          subject: qcLot({ cmm_ready: true }),
+          links: { window_id: nightQcWin },
+          expect: {
+            kind: 'deny',
+            code: 'night_shift_qc_blocked',
+            reason: 'Final quality release and CMM signoff are hard-blocked during night-shift windows.',
+          },
+        },
+        // Night shift unqueued pending-QC lot (cmm_ready=false) queues deterministically to next_day_window_id=81 without releasing!
+        {
+          nowUs: 300,
+          subject: qcLot({ cmm_ready: false, queued_window_id: 0 }),
+          links: { window_id: nightQcWin },
+          expect: {
+            kind: 'propose',
+            intent: 'queue_for_day_shift',
+            params: { next_window_id: 81 },
+            changes: { queued_window_id: 81 },
+            reason: 'Queue night-shift pending-QC lot deterministically to next open day-shift window.',
+          },
+        },
+        // Day shift with full metrology capacity queues to next open day window 82.
+        {
+          nowUs: 400,
+          subject: qcLot({ queued_window_id: 81 }),
+          links: { window_id: fullDayQcWin },
+          expect: {
+            kind: 'propose',
+            intent: 'queue_for_day_shift',
+            params: { next_window_id: 82 },
+            changes: { queued_window_id: 82 },
+            reason: 'Day-shift metrology capacity insufficient; queue lot to next open day-shift window.',
+          },
+        },
+        // Day shift missing CMM measurement routes structured need to cmm_inspector (self-check & telemetry never bypass).
+        {
+          nowUs: 400,
+          subject: qcLot({ cmm_ready: false }),
+          links: { window_id: openDayQcWin },
+          expect: {
+            kind: 'need',
+            code: 'cmm_measurement',
+            missing: ['cmm_ready'],
+            suppliedBy: 'cmm_inspector',
+            reason: 'Precision CMM measurement evidence is required before quality release.',
+          },
+        },
+        // Day shift with sufficient metrology capacity and full metrology evidence approves quality release.
+        {
+          nowUs: 400,
+          subject: qcLot({ queued_window_id: 81 }),
+          links: { window_id: openDayQcWin },
+          expect: {
+            kind: 'propose',
+            intent: 'approve_quality_release',
+            params: { qty: 20, cmm_ok: true, released: true, cleared_window_id: 0 },
+            changes: {
+              pending_qc_qty: 0,
+              qc_available_qty: 20,
+              qc_released_qty: 20,
+              cmm_verified: true,
+              qc_released: true,
+              queued_window_id: 0,
+            },
+            reason: 'Record CMM signoff and formal day-shift quality release.',
+          },
+        },
+      ],
+      [
+        // Multi-step night-shift trajectory: step 0 queues to window 81, step 1 immediately hard-blocks on night_shift_qc_blocked.
+        {
+          clocksUs: [300, 310, 320],
+          subject: qcLot({ cmm_ready: false, queued_window_id: 0 }),
+          links: { window_id: nightQcWin },
+          expectSteps: [
+            {
+              step: 0,
+              nowUs: 300,
+              hypothetical: false,
+              next: { ...qcLot({ cmm_ready: false, queued_window_id: 81 }), links: { window_id: nightQcWin } },
+              decision: {
+                kind: 'propose',
+                intent: 'queue_for_day_shift',
+                params: { next_window_id: 81 },
+                changes: { queued_window_id: 81 },
+                reason: 'Queue night-shift pending-QC lot deterministically to next open day-shift window.',
+              },
+            },
+            {
+              step: 1,
+              nowUs: 310,
+              hypothetical: true,
+              next: { ...qcLot({ cmm_ready: false, queued_window_id: 81 }), links: { window_id: nightQcWin } },
+              decision: {
+                kind: 'deny',
+                code: 'night_shift_qc_blocked',
+                reason: 'Final quality release and CMM signoff are hard-blocked during night-shift windows.',
+              },
+            },
+          ],
+        },
+      ],
+      [],
+    );
+
+    // 4. release_customer_shipment: enforces shipped_qty <= qc_released_qty <= machined_qty <= planned_qty, never trusts telemetry/self-check alone.
+    const shipLot = (overrides: Record<string, number | boolean> = {}) => ({
+      planned_qty: 20,
+      remaining_machining_qty: 0,
+      machined_qty: 20,
+      pending_qc_qty: 8,
+      qc_released_qty: 12,
+      qc_available_qty: 12,
+      shipped_qty: 0,
+      request_qty: 10,
+      operator_self_checked: true,
+      machine_telemetry_ok: true,
+      cmm_verified: true,
+      qc_released: true,
+      queued_window_id: 0,
+      ...overrides,
+    });
+    const shipWin = { id: 81, revision: 'wd1', is_night_shift: false, window_open: true };
+
+    await compareLinkedAndReconcile(
+      shiftModel,
+      shipmentRule,
+      'release_customer_shipment',
+      [
+        // Machined 20 with operator_self_checked=true and machine_telemetry_ok=true, but qc_released=false -> need formal_quality_release!
+        {
+          nowUs: 500,
+          subject: shipLot({
+            pending_qc_qty: 20,
+            qc_released_qty: 0,
+            qc_available_qty: 0,
+            cmm_verified: false,
+            qc_released: false,
+          }),
+          links: { window_id: shipWin },
+          expect: {
+            kind: 'need',
+            code: 'formal_quality_release',
+            missing: ['qc_released', 'cmm_verified', 'qc_released_qty'],
+            suppliedBy: 'quality_inspector',
+            reason: 'Operator observation and machine telemetry cannot substitute for formal quality release.',
+          },
+        },
+        // Requesting 15 when only 12 are formally QC-released (even though 20 are machined!) -> gap answer (shippable 12, gap 3).
+        {
+          nowUs: 500,
+          subject: shipLot({ request_qty: 15 }),
+          links: { window_id: shipWin },
+          expect: {
+            kind: 'answer',
+            value: { shippable_qty: 12, unreleased_gap_qty: 3 },
+            reason: 'Independent quality release quantity does not cover the requested customer shipment.',
+          },
+        },
+        // Requesting 10 within 12 QC-released -> propose ship_released_lot conserving total planned_qty.
+        {
+          nowUs: 500,
+          subject: shipLot({ request_qty: 10 }),
+          links: { window_id: shipWin },
+          expect: {
+            kind: 'propose',
+            intent: 'ship_released_lot',
+            params: { qty: 10 },
+            changes: { qc_available_qty: 2, shipped_qty: 10 },
+            reason: 'Release formally QC-approved quantity for customer shipment.',
+          },
+        },
+        // Corrupt ledger where shipped_qty > qc_released_qty -> deny quantity_hierarchy_violated.
+        {
+          nowUs: 500,
+          subject: shipLot({ shipped_qty: 14, qc_available_qty: 0, qc_released_qty: 12, pending_qc_qty: 6 }),
+          links: { window_id: shipWin },
+          expect: {
+            kind: 'deny',
+            code: 'quantity_hierarchy_violated',
+            reason: 'Lot ledger violates shipped <= qc_released <= machined <= planned conservation.',
+          },
+        },
+      ],
+      [],
+      [],
+    );
+  },
+);
+
+test(
+  'rework registration, zero-double-counting lot conservation, independent re-inspection and multi-machine labor-pool conservation match in TS and Go',
+  { skip },
+  async () => {
+    const modelSource = readFileSync(new URL('../examples/rework-labor.model.ts', import.meta.url), 'utf8');
+    const reworkModel = readModel(modelSource);
+    const executeReworkRule = readFileSync(
+      new URL('../examples/rework-labor/execute-rework.rule.ts', import.meta.url),
+      'utf8',
+    );
+    const reworkReleaseRule = readFileSync(
+      new URL('../examples/rework-labor/rework-release.rule.ts', import.meta.url),
+      'utf8',
+    );
+    const allocateLaborRule = readFileSync(
+      new URL('../examples/rework-labor/allocate-shift-labor.rule.ts', import.meta.url),
+      'utf8',
+    );
+
+    const projectedLot = projectBoundRow(
+      reworkModel,
+      'containment_lot',
+      {
+        tenant_id: 1,
+        entity_id: 1,
+        id: 301,
+        revision: 'cl-1',
+        updated_at_us: 2000,
+        active_rework_order_id: 41,
+        batch_no: 'LOT-301',
+        physical_lot_qty: 50,
+        primary_accepted_qty: 42,
+        rework_accepted_qty: 0,
+        nonconforming_held_qty: 6,
+        confirmed_scrap_qty: 2,
+        completed_rework_qty: 6,
+        step_rework_qty: 0,
+        reinspection_good_qty: 5,
+        reinspection_scrap_qty: 1,
+        reinspection_inspector_id: 808,
+      },
+      'rework_release',
+    );
+    assert.equal(projectedLot?.lot_qty, 50);
+    assert.equal(projectedLot?.held_rework_qty, 6);
+
+    const orderLink = (overrides: Record<string, number | boolean | string> = {}) => ({
+      id: 41,
+      revision: 'rw-1',
+      registered: true,
+      authorized_qty: 6,
+      rework_operator_id: 701,
+      execution_completed: true,
+      ...overrides,
+    });
+
+    // 1. execute_rework: forbidden unless rework order is registered against held_rework_qty.
+    const execSubject = (overrides: Record<string, number> = {}) => ({
+      lot_qty: 50,
+      good_primary_qty: 42,
+      good_reworked_qty: 0,
+      held_rework_qty: 6,
+      scrapped_qty: 2,
+      rework_executed_qty: 2,
+      request_rework_qty: 4,
+      ...overrides,
+    });
+
+    await compareLinkedAndReconcile(
+      reworkModel,
+      executeReworkRule,
+      'execute_rework',
+      [
+        {
+          nowUs: 100,
+          subject: execSubject(),
+          links: { rework_order_id: null },
+          expect: {
+            kind: 'deny',
+            code: 'unregistered_rework_order',
+            reason: 'Rework execution is forbidden without a registered rework order.',
+          },
+        },
+        {
+          nowUs: 100,
+          subject: execSubject(),
+          links: { rework_order_id: orderLink({ registered: false }) },
+          expect: {
+            kind: 'deny',
+            code: 'unregistered_rework_order',
+            reason: 'Rework execution is forbidden without a registered rework order.',
+          },
+        },
+        {
+          nowUs: 100,
+          subject: execSubject(),
+          links: { rework_order_id: orderLink({ authorized_qty: 8 }) },
+          expect: {
+            kind: 'deny',
+            code: 'rework_not_backed_by_hold',
+            reason: 'Registered rework order quantity must be backed by held non-conforming quantity.',
+          },
+        },
+        {
+          nowUs: 100,
+          subject: execSubject({ good_reworked_qty: 1 }),
+          links: { rework_order_id: orderLink() },
+          expect: {
+            kind: 'deny',
+            code: 'lot_conservation_mismatch',
+            reason: 'Primary good, reworked good, held rework, and scrap quantities must equal physical lot quantity.',
+          },
+        },
+        {
+          nowUs: 100,
+          subject: execSubject(),
+          links: { rework_order_id: orderLink({ execution_completed: false }) },
+          expect: {
+            kind: 'propose',
+            intent: 'record_rework_execution',
+            params: { qty: 4 },
+            changes: { rework_executed_qty: 6 },
+            reason: 'Record rework execution against registered held non-conforming pieces.',
+          },
+        },
+      ],
+      [],
+      [],
+    );
+
+    // 2. rework_release: zero-double-counting conservation + independent re-inspection (inspector_id != rework_operator_id).
+    const releaseSubject = (overrides: Record<string, number> = {}) => ({
+      lot_qty: 50,
+      good_primary_qty: 42,
+      good_reworked_qty: 0,
+      held_rework_qty: 6,
+      scrapped_qty: 2,
+      rework_executed_qty: 6,
+      reinspect_pass_qty: 5,
+      reinspect_scrap_qty: 1,
+      inspector_id: 808,
+      ...overrides,
+    });
+
+    await compareLinkedAndReconcile(
+      reworkModel,
+      reworkReleaseRule,
+      'rework_release',
+      [
+        // Missing rework order -> deny unregistered_rework_order.
+        {
+          nowUs: 200,
+          subject: releaseSubject(),
+          links: { rework_order_id: null },
+          expect: {
+            kind: 'deny',
+            code: 'unregistered_rework_order',
+            reason: 'Rework release requires a registered rework order.',
+          },
+        },
+        // Execution incomplete -> structured need rework_execution_complete.
+        {
+          nowUs: 200,
+          subject: releaseSubject(),
+          links: { rework_order_id: orderLink({ execution_completed: false }) },
+          expect: {
+            kind: 'need',
+            code: 'rework_execution_complete',
+            missing: ['rework_order_id.execution_completed'],
+            suppliedBy: 'rework_operator',
+            reason: 'Rework execution must finish before re-inspection release.',
+          },
+        },
+        // Missing inspector (0) -> structured need independent_reinspection.
+        {
+          nowUs: 200,
+          subject: releaseSubject({ inspector_id: 0 }),
+          links: { rework_order_id: orderLink() },
+          expect: {
+            kind: 'need',
+            code: 'independent_reinspection',
+            missing: ['inspector_id'],
+            suppliedBy: 'quality_inspector',
+            reason: 'Assign an independent quality inspector to verify reworked pieces.',
+          },
+        },
+        // Self re-inspection (inspector_id == rework_operator_id == 701) -> deny self_reinspection_forbidden!
+        {
+          nowUs: 200,
+          subject: releaseSubject({ inspector_id: 701 }),
+          links: { rework_order_id: orderLink() },
+          expect: {
+            kind: 'deny',
+            code: 'self_reinspection_forbidden',
+            reason: 'Rework release requires an inspector distinct from the rework operator.',
+          },
+        },
+        // Disposition exceeding held_rework_qty -> deny disposition_exceeds_held_rework.
+        {
+          nowUs: 200,
+          subject: releaseSubject({ reinspect_pass_qty: 6, reinspect_scrap_qty: 1 }),
+          links: { rework_order_id: orderLink() },
+          expect: {
+            kind: 'deny',
+            code: 'disposition_exceeds_held_rework',
+            reason: 'Re-inspection disposition cannot exceed authorized, executed, or held rework quantity.',
+          },
+        },
+        // Independent inspector converts 6 held_rework_qty -> 5 good_reworked_qty + 1 scrapped_qty (42 + 5 + 0 + 3 == 50 conserved!).
+        {
+          nowUs: 200,
+          subject: releaseSubject(),
+          links: { rework_order_id: orderLink() },
+          expect: {
+            kind: 'propose',
+            intent: 'complete_rework_release',
+            params: { good_delta: 5, scrap_delta: 1, held_delta: 6, executed_after: 0 },
+            changes: { held_rework_qty: 0, good_reworked_qty: 5, scrapped_qty: 3, rework_executed_qty: 0 },
+            reason: 'Convert held rework pieces into reworked good and scrap without double-counting.',
+          },
+        },
+      ],
+      [],
+      [
+        {
+          predicted: releaseSubject({ good_reworked_qty: 5, held_rework_qty: 0, scrapped_qty: 3, rework_executed_qty: 0 }),
+          observed: releaseSubject({ good_reworked_qty: 4, held_rework_qty: 0, scrapped_qty: 4, rework_executed_qty: 0 }),
+          links: { rework_order_id: orderLink() },
+          expect: {
+            matched: false,
+            drifts: [
+              { field: 'good_reworked_qty', predicted: 5, observed: 4, delta: -1 },
+              { field: 'scrapped_qty', predicted: 3, observed: 4, delta: 1 },
+            ],
+          },
+        },
+      ],
+    );
+
+    // Fault-injection proof on double-counting transition: if held_rework_qty is NOT decremented when good_reworked_qty increases,
+    // Praxis's declared conserve invariant [['good_primary_qty', 'good_reworked_qty', 'held_rework_qty', 'scrapped_qty']]
+    // catches double-counting fail-closed with invariant_violated in both TS and Go!
+    const faultyDoubleCountModel: Model = {
+      ...reworkModel,
+      decisions: {
+        ...reworkModel.decisions,
+        rework_release: {
+          ...reworkModel.decisions.rework_release!,
+          transitions: {
+            complete_rework_release: {
+              // Fault: omits held_rework_qty: { sub: 'held_delta' }, inflating total output above physical pieces!
+              good_reworked_qty: { add: 'good_delta' },
+              scrapped_qty: { add: 'scrap_delta' },
+              rework_executed_qty: 'executed_after',
+            },
+          },
+        },
+      },
+    };
+
+    await compareLinkedAndReconcile(
+      faultyDoubleCountModel,
+      reworkReleaseRule,
+      'rework_release',
+      [
+        {
+          nowUs: 200,
+          subject: releaseSubject(),
+          links: { rework_order_id: orderLink() },
+          expect: { kind: 'deny', code: 'invariant_violated', reason: 'invariant_violated' },
+        },
+      ],
+      [],
+      [],
+    );
+
+    // 3. allocate_shift_labor: multi-machine labor-pool conservation, rework labor registration gate, and naive 1:1 rejection.
+    const runItem = (
+      id: number,
+      naive_machine_minutes: number,
+      allocated_minutes: number,
+      allocated_wage_cents: number,
+      pool_id = 1,
+    ) => ({
+      id,
+      revision: `run-${id}`,
+      pool_id,
+      naive_machine_minutes,
+      allocated_minutes,
+      allocated_wage_cents,
+    });
+    const poolSubject = (overrides: Record<string, number | boolean> = {}) => ({
+      operator_id: 701,
+      shift_pool_minutes: 480,
+      allocated_minutes: 360,
+      unallocated_minutes: 120,
+      shift_wage_pool_cents: 24000,
+      allocated_wage_cents: 18000,
+      unallocated_wage_cents: 6000,
+      request_minutes: 120,
+      request_wage_cents: 6000,
+      is_rework_labor: false,
+      naive_1to1_estimate: false,
+      ...overrides,
+    });
+    const reworkLaborLinks = {
+      rework_order_id: { id: 41, revision: 'rw-1', registered: true, authorized_qty: 6, rework_operator_id: 701 },
+      lot_id: { id: 301, revision: 'cl-1', lot_qty: 50, held_rework_qty: 6 },
+    };
+    const noReworkLinks = { rework_order_id: null, lot_id: null };
+
+    await compareCollections(
+      reworkModel,
+      allocateLaborRule,
+      'allocate_shift_labor',
+      [
+        // Rework labor booking without registered rework order is forbidden!
+        {
+          nowUs: 300,
+          subject: poolSubject({ is_rework_labor: true }),
+          links: noReworkLinks,
+          collections: {
+            runs: { complete: true, items: [runItem(1, 420, 200, 10000), runItem(2, 380, 160, 8000)] },
+          },
+          expect: {
+            kind: 'deny',
+            code: 'unregistered_rework_labor',
+            reason: 'Rework labor booking is forbidden without a registered rework order backed by held quantity.',
+          },
+        },
+        // Rework labor booking with registered rework order backed by held_rework_qty books final concurrent run cleanly to pool=480!
+        {
+          nowUs: 300,
+          subject: poolSubject({ is_rework_labor: true }),
+          links: reworkLaborLinks,
+          collections: {
+            runs: { complete: true, items: [runItem(1, 420, 200, 10000), runItem(2, 380, 160, 8000)] },
+          },
+          expect: {
+            kind: 'propose',
+            intent: 'book_concurrent_labor',
+            params: { minutes: 120, wage_cents: 6000, concurrent_runs: 2 },
+            changes: {
+              allocated_minutes: 480,
+              unallocated_minutes: 0,
+              allocated_wage_cents: 24000,
+              unallocated_wage_cents: 0,
+            },
+            reason: 'Allocate bounded conserved operator shift labor to concurrent machine run.',
+          },
+        },
+        // Naive 1:1 unallocated machine-time estimate flag is rejected!
+        {
+          nowUs: 300,
+          subject: poolSubject({ naive_1to1_estimate: true, request_minutes: 420, request_wage_cents: 21000 }),
+          links: noReworkLinks,
+          collections: {
+            runs: { complete: true, items: [runItem(1, 420, 200, 10000), runItem(2, 380, 160, 8000)] },
+          },
+          expect: {
+            kind: 'deny',
+            code: 'naive_1to1_estimate_rejected',
+            reason: 'Naive 1:1 unallocated machine-runtime labor estimates violate multi-machine shift conservation.',
+          },
+        },
+        // Over-allocating beyond remaining shift pool (e.g. charging 300 min when 120 min remain) is rejected!
+        {
+          nowUs: 300,
+          subject: poolSubject({ request_minutes: 300, request_wage_cents: 15000 }),
+          links: noReworkLinks,
+          collections: {
+            runs: { complete: true, items: [runItem(1, 420, 200, 10000), runItem(2, 380, 160, 8000)] },
+          },
+          expect: {
+            kind: 'deny',
+            code: 'labor_pool_exceeded',
+            reason: 'Requested labor exceeds remaining operator shift pool capacity.',
+          },
+        },
+        // Unsettled shift query (360 allocated of 480 pool across 2 machines running 800 naive minutes) flags pool_conserved=false and naive overcount!
+        {
+          nowUs: 300,
+          subject: poolSubject({ request_minutes: 0, request_wage_cents: 0 }),
+          links: noReworkLinks,
+          collections: {
+            runs: { complete: true, items: [runItem(1, 420, 200, 10000), runItem(2, 380, 160, 8000)] },
+          },
+          expect: {
+            kind: 'answer',
+            value: {
+              pool_conserved: false,
+              concurrent_runs: 2,
+              remaining_minutes: 120,
+              remaining_wage_cents: 6000,
+              naive_overcount_minutes: 440,
+            },
+            reason: 'Operator shift labor pool has unallocated balance remaining across concurrent runs.',
+          },
+        },
+        // Fully conserved shift settlement across 3 concurrent machines (200+160+120 == 480 min, 10000+8000+6000 == 24000 cents, 1100 naive min -> 620 overcount avoided)!
+        {
+          nowUs: 300,
+          subject: poolSubject({
+            allocated_minutes: 480,
+            unallocated_minutes: 0,
+            allocated_wage_cents: 24000,
+            unallocated_wage_cents: 0,
+            request_minutes: 0,
+            request_wage_cents: 0,
+          }),
+          links: noReworkLinks,
+          collections: {
+            runs: {
+              complete: true,
+              items: [runItem(1, 420, 200, 10000), runItem(2, 380, 160, 8000), runItem(3, 300, 120, 6000)],
+            },
+          },
+          expect: {
+            kind: 'answer',
+            value: {
+              pool_conserved: true,
+              concurrent_runs: 3,
+              remaining_minutes: 0,
+              remaining_wage_cents: 0,
+              naive_overcount_minutes: 620,
+            },
+            reason: 'Allocated labor across concurrent runs strictly equals the operator shift pool.',
+          },
+        },
+        // Incomplete concurrent_run set is stopped by set-completeness gate.
+        {
+          nowUs: 300,
+          subject: poolSubject({ request_minutes: 0, request_wage_cents: 0 }),
+          links: noReworkLinks,
+          collections: { runs: { complete: false, items: [runItem(1, 420, 200, 10000)] } },
+          expect: { kind: 'need', code: 'incomplete_set', reason: 'incomplete_set' },
+        },
+      ],
+      [],
+      [],
     );
   },
 );

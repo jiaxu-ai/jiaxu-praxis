@@ -116,6 +116,65 @@ try {
     '2',
   );
 
+  const shiftMetrology = readFileSync('examples/shift-metrology.model.ts', 'utf8');
+  sql(compile(shiftMetrology).sql);
+  assert.equal(
+    sql("SELECT count(*) FROM information_schema.tables WHERE table_schema='shift_metrology';"),
+    '3',
+  );
+  sql(`
+    INSERT INTO shift_metrology.metrology_window
+      (tenant_id,entity_id,id,revision,shift_code,is_night_shift,window_open,capacity_minutes,used_minutes,free_minutes,requested_minutes,next_day_window_id)
+      VALUES (10,2,81,'w1','day',false,true,240,90,150,60,82);
+    INSERT INTO shift_metrology.inspection_slot
+      (tenant_id,entity_id,id,revision,window_id,slot_kind,booked_minutes,cmm_required)
+      VALUES (10,2,901,'s1',81,'cmm',90,true);
+    INSERT INTO shift_metrology.production_lot
+      (tenant_id,entity_id,id,revision,window_id,lot_code,planned_qty,remaining_machining_qty,machined_qty,pending_qc_qty,qc_released_qty,qc_available_qty,shipped_qty,request_qty,inspection_minutes_needed,operator_self_checked,machine_telemetry_ok,first_piece_verified,gauge_verified,cmm_ready,cmm_verified,qc_released,queued_window_id)
+      VALUES (10,2,501,'l1',81,'LOT-501',20,0,20,0,20,20,0,10,60,true,true,true,true,true,true,true,0);
+  `);
+  assert.throws(
+    () =>
+      sql(`
+        \\set VERBOSITY verbose
+        INSERT INTO shift_metrology.inspection_slot
+          (tenant_id,entity_id,id,revision,window_id,slot_kind,booked_minutes,cmm_required)
+          VALUES (10,3,902,'s2',81,'cmm',30,true);
+      `),
+    /23503/,
+  );
+
+  const reworkLabor = readFileSync('examples/rework-labor.model.ts', 'utf8');
+  sql(compile(reworkLabor).sql);
+  assert.equal(
+    sql("SELECT count(*) FROM information_schema.tables WHERE table_schema='rework_labor';"),
+    '4',
+  );
+  sql(`
+    INSERT INTO rework_labor.rework_order
+      (tenant_id,entity_id,id,revision,order_code,registered,authorized_qty,rework_operator_id,execution_completed)
+      VALUES (10,2,41,'rw1','RW-41',true,6,701,true);
+    INSERT INTO rework_labor.containment_lot
+      (tenant_id,entity_id,id,revision,rework_order_id,lot_code,lot_qty,good_primary_qty,good_reworked_qty,held_rework_qty,scrapped_qty,rework_executed_qty,request_rework_qty,reinspect_pass_qty,reinspect_scrap_qty,inspector_id)
+      VALUES (10,2,301,'cl1',41,'CL-301',50,42,0,6,2,6,0,5,1,808);
+    INSERT INTO rework_labor.operator_shift_pool
+      (tenant_id,entity_id,id,revision,rework_order_id,lot_id,shift_code,operator_id,shift_pool_minutes,allocated_minutes,unallocated_minutes,shift_wage_pool_cents,allocated_wage_cents,unallocated_wage_cents,request_minutes,request_wage_cents,is_rework_labor,naive_1to1_estimate)
+      VALUES (10,2,600,'p1',41,301,'day',701,480,480,0,24000,24000,0,0,0,true,false);
+    INSERT INTO rework_labor.concurrent_run
+      (tenant_id,entity_id,id,revision,pool_id,machine_code,naive_machine_minutes,allocated_minutes,allocated_wage_cents)
+      VALUES (10,2,1,'r1',600,'MC-01',420,480,24000);
+  `);
+  assert.throws(
+    () =>
+      sql(`
+        \\set VERBOSITY verbose
+        INSERT INTO rework_labor.concurrent_run
+          (tenant_id,entity_id,id,revision,pool_id,machine_code,naive_machine_minutes,allocated_minutes,allocated_wage_cents)
+          VALUES (11,2,2,'r2',600,'MC-02',300,100,5000);
+      `),
+    /23503/,
+  );
+
   // Two plants in one tenant share a specification. A job can select a slot
   // in another plant only by declaring the site explicitly. The local slot
   // still belongs to the job's own plant. SQL is concerned with integrity;
