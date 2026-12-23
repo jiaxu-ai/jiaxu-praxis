@@ -1,6 +1,6 @@
 # `jiaxu-praxis` Public OSS `jxstack` Gates
 
-Wires pinned [`jiaxu-ai/jxstack`](https://github.com/jiaxu-ai/jxstack) (`303e3e41`) public open-source gates into `jiaxu-praxis` CI and local workflows.
+Wires pinned [`jiaxu-ai/jxstack`](https://github.com/jiaxu-ai/jxstack) (`c0d2654b`) public open-source gates into `jiaxu-praxis` CI and local workflows. Local offline snapshots (`../jxstack`, `~/.jxstack`, or `$JXSTACK_ROOT`) are verified against both the pinned commit SHA and the recursive `checks/` SHA-256 digest unless `JXSTACK_ALLOW_UNPINNED=1` is explicitly set.
 
 ## Commands
 
