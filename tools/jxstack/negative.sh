@@ -3,7 +3,7 @@
 # Every gate must be observed failing on a realistic broken variant.
 set -euo pipefail
 
-JXSTACK_PIN="059ab0aa8ce6f1f2d3fac321c5e38906bb3caf80"
+JXSTACK_PIN="40b65f8e9689eb44a7a1f34a49de98aed6cd6b15"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
@@ -19,11 +19,14 @@ if [[ "${1:-}" == "--prepare" ]]; then
   JXSTACK_DIR="${TMP}/jxstack"
 else
   LOCAL_REPO="${JXSTACK_ROOT:-$(dirname "${REPO_ROOT}")/jxstack}"
+  if [[ ! -d "${LOCAL_REPO}/checks" && -d "${HOME}/.jxstack/checks" ]]; then
+    LOCAL_REPO="${HOME}/.jxstack"
+  fi
   if [[ ! -d "${LOCAL_REPO}/checks" ]]; then
     echo "[FAIL] jxstack checkout not found at ${LOCAL_REPO}. Pass --prepare or set JXSTACK_ROOT." >&2
     exit 1
   fi
-  if [[ "${JXSTACK_ALLOW_UNPINNED:-0}" == "1" || ! -d "${LOCAL_REPO}/.git" ]]; then
+  if [[ "${JXSTACK_ALLOW_UNPINNED:-0}" == "1" || ! -e "${LOCAL_REPO}/.git" ]]; then
     JXSTACK_DIR="${LOCAL_REPO}"
   elif git -C "${LOCAL_REPO}" cat-file -e "${JXSTACK_PIN}^{commit}" 2>/dev/null; then
     mkdir -p "${TMP}/jxstack"

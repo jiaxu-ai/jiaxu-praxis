@@ -1,6 +1,6 @@
 # `jiaxu-praxis` Public OSS `jxstack` Gates
 
-Wires pinned [`jiaxu-ai/jxstack`](https://github.com/jiaxu-ai/jxstack) (`059ab0aa`) public open-source gates into `jiaxu-praxis` CI and local workflows.
+Wires pinned [`jiaxu-ai/jxstack`](https://github.com/jiaxu-ai/jxstack) (`40b65f8e`) public open-source gates into `jiaxu-praxis` CI and local workflows.
 
 ## Commands
 
