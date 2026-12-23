@@ -3,7 +3,7 @@
 # Expects caller to set REPO_ROOT before calling resolve_jxstack <mode_arg> <stage_dir>.
 # Exports: JXSTACK_PIN, JXSTACK_CHECKS_SHA256, JXSTACK_DIR, JXSTACK_VERSION_LABEL.
 
-JXSTACK_PIN="c0d2654bdf409ab12dcc2cbd24ce3917b8a6ba15"
+JXSTACK_PIN="8a5d0189ea09b5a9a055594f0efb0dd5c63ebaa6"
 JXSTACK_CHECKS_SHA256="7248f141344e35cb7e76c9bc4e0f6b763ca2b559a64fb6ebc0ec0bce69fa81e6"
 
 _jxstack_verify_dir() {
