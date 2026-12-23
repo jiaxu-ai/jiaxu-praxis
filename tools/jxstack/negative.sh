@@ -3,37 +3,14 @@
 # Every gate must be observed failing on a realistic broken variant.
 set -euo pipefail
 
-JXSTACK_PIN="059ab0aa8ce6f1f2d3fac321c5e38906bb3caf80"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=resolve.sh
+source "${SCRIPT_DIR}/resolve.sh"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
-
-if [[ "${1:-}" == "--prepare" ]]; then
-  GIT_DIR="${TMP}/jxstack-git"
-  git init -q "${GIT_DIR}"
-  git -C "${GIT_DIR}" fetch -q --depth=1 https://github.com/jiaxu-ai/jxstack.git "${JXSTACK_PIN}"
-  mkdir -p "${TMP}/jxstack"
-  git -C "${GIT_DIR}" archive "${JXSTACK_PIN}" | tar -xf - -C "${TMP}/jxstack"
-  JXSTACK_DIR="${TMP}/jxstack"
-else
-  LOCAL_REPO="${JXSTACK_ROOT:-$(dirname "${REPO_ROOT}")/jxstack}"
-  if [[ ! -d "${LOCAL_REPO}/checks" ]]; then
-    echo "[FAIL] jxstack checkout not found at ${LOCAL_REPO}. Pass --prepare or set JXSTACK_ROOT." >&2
-    exit 1
-  fi
-  if [[ "${JXSTACK_ALLOW_UNPINNED:-0}" == "1" || ! -d "${LOCAL_REPO}/.git" ]]; then
-    JXSTACK_DIR="${LOCAL_REPO}"
-  elif git -C "${LOCAL_REPO}" cat-file -e "${JXSTACK_PIN}^{commit}" 2>/dev/null; then
-    mkdir -p "${TMP}/jxstack"
-    git -C "${LOCAL_REPO}" archive "${JXSTACK_PIN}" | tar -xf - -C "${TMP}/jxstack"
-    JXSTACK_DIR="${TMP}/jxstack"
-  else
-    echo "[FAIL] local ${LOCAL_REPO} does not contain pinned commit ${JXSTACK_PIN}. Run 'git -C ${LOCAL_REPO} fetch' or pass --prepare." >&2
-    exit 1
-  fi
-fi
+resolve_jxstack "${1:-}" "${TMP}"
 
 expect_fail() {
   local label="$1"
@@ -85,4 +62,82 @@ node "${JXSTACK_DIR}/checks/jx-proof-receipt.mjs" --template praxis-rule-change 
 expect_fail "self-verified praxis-rule-change proof receipt" \
   node "${JXSTACK_DIR}/checks/jx-proof-receipt.mjs" --verify "${TMP}/self-verified-receipt.json"
 
-echo "[OK] All 5 jiaxu-praxis mutation proofs caught their injected breaks (pin=${JXSTACK_PIN:0:8})."
+# 5. Offline snapshot version & digest enforcement regression tests (4 cases)
+if [[ "${JXSTACK_SKIP_OFFLINE_MATRIX:-0}" != "1" ]]; then
+  mkdir -p "${TMP}/snap-valid" "${TMP}/snap-stale" "${TMP}/snap-tampered" "${TMP}/snap-nometa"
+  cp -R "${JXSTACK_DIR}/checks" "${TMP}/snap-valid/checks"
+  node --input-type=module - "${TMP}/snap-valid" "${JXSTACK_PIN}" <<'NODE'
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+const [dir, pin] = process.argv.slice(2);
+const checksDir = path.join(dir, 'checks');
+const files = [];
+const walk = (abs, pre) => {
+  for (const n of fs.readdirSync(abs).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    const p = path.join(abs, n);
+    const rel = pre ? `${pre}/${n}` : n;
+    const st = fs.lstatSync(p);
+    if (st.isDirectory()) walk(p, rel);
+    else if (st.isFile()) files.push({ rel, p });
+  }
+};
+walk(checksDir, '');
+const sha = {};
+const lines = [];
+for (const { rel, p } of files) {
+  const h = createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+  sha[rel] = h;
+  lines.push(`${h}  checks/${rel}\n`);
+}
+const digest = createHash('sha256').update(lines.join(''), 'utf8').digest('hex');
+fs.writeFileSync(path.join(dir, '.jxstack-install.json'), JSON.stringify({
+  schema: 'jx.local_install.v1',
+  mode: 'copy',
+  commit: pin,
+  dirty: false,
+  checks_digest: digest,
+  checks_sha256: sha,
+}, null, 2) + '\n');
+NODE
+  cp -R "${TMP}/snap-valid/." "${TMP}/snap-stale/"
+  node --input-type=module - "${TMP}/snap-stale/.jxstack-install.json" <<'NODE'
+import fs from 'node:fs';
+const p = process.argv[2];
+const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+d.commit = '059ab0aa00000000000000000000000000000000';
+fs.writeFileSync(p, JSON.stringify(d, null, 2) + '\n');
+NODE
+  cp -R "${TMP}/snap-valid/." "${TMP}/snap-tampered/"
+  printf '\n// tampered\n' >> "${TMP}/snap-tampered/checks/jx-hygiene.mjs"
+  cp -R "${JXSTACK_DIR}/checks" "${TMP}/snap-nometa/checks"
+
+  VALID_OUT="$(env -u JXSTACK_ALLOW_UNPINNED JXSTACK_ROOT="${TMP}/snap-valid" "${SCRIPT_DIR}/verify.sh" 2>&1)"
+  if ! grep -q "source=local-snapshot" <<< "${VALID_OUT}"; then
+    echo "[FAIL] Valid offline snapshot did not report source=local-snapshot!" >&2
+    echo "${VALID_OUT}" >&2
+    exit 1
+  fi
+  echo "[OK]   Offline snapshot verified: valid copy snapshot passes with source=local-snapshot"
+
+  expect_fail "stale offline snapshot rejected by verify.sh" \
+    env -u JXSTACK_ALLOW_UNPINNED JXSTACK_ROOT="${TMP}/snap-stale" "${SCRIPT_DIR}/verify.sh"
+  expect_fail "stale offline snapshot rejected by negative.sh" \
+    env -u JXSTACK_ALLOW_UNPINNED JXSTACK_ROOT="${TMP}/snap-stale" JXSTACK_SKIP_OFFLINE_MATRIX=1 "${SCRIPT_DIR}/negative.sh"
+  expect_fail "tampered offline snapshot rejected by verify.sh" \
+    env -u JXSTACK_ALLOW_UNPINNED JXSTACK_ROOT="${TMP}/snap-tampered" "${SCRIPT_DIR}/verify.sh"
+  expect_fail "offline dir missing metadata rejected by verify.sh" \
+    env -u JXSTACK_ALLOW_UNPINNED JXSTACK_ROOT="${TMP}/snap-nometa" "${SCRIPT_DIR}/verify.sh"
+  expect_fail "offline dir missing metadata rejected by negative.sh" \
+    env -u JXSTACK_ALLOW_UNPINNED JXSTACK_ROOT="${TMP}/snap-nometa" JXSTACK_SKIP_OFFLINE_MATRIX=1 "${SCRIPT_DIR}/negative.sh"
+
+  UNPINNED_OUT="$(JXSTACK_ROOT="${TMP}/snap-nometa" JXSTACK_ALLOW_UNPINNED=1 "${SCRIPT_DIR}/verify.sh" 2>&1)"
+  if ! grep -q "UNPINNED" <<< "${UNPINNED_OUT}" || ! grep -q "unverified-no-metadata" <<< "${UNPINNED_OUT}"; then
+    echo "[FAIL] JXSTACK_ALLOW_UNPINNED=1 did not report explicit UNPINNED / unverified state!" >&2
+    echo "${UNPINNED_OUT}" >&2
+    exit 1
+  fi
+  echo "[OK]   Offline override verified: JXSTACK_ALLOW_UNPINNED=1 succeeds and marks UNPINNED"
+fi
+
+echo "[OK] All jiaxu-praxis mutation & offline-pin proofs passed (${JXSTACK_VERSION_LABEL})."
