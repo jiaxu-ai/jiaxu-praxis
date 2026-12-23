@@ -4,7 +4,7 @@
 # CI reproducible usage: ./tools/jxstack/verify.sh --prepare
 set -euo pipefail
 
-JXSTACK_PIN="40b65f8e9689eb44a7a1f34a49de98aed6cd6b15"
+JXSTACK_PIN="303e3e41e4e522ca9eeda8b3909641f06bf5d681"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
